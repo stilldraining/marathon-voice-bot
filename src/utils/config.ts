@@ -1,9 +1,30 @@
-// Centralised config — all env vars validated at startup
+export interface Config {
+  discord: {
+    token: string;
+    clientId: string;
+  };
+  picovoice: {
+    accessKey: string;
+  };
+  openai: {
+    apiKey: string;
+    realtimeVoice: string;
+  };
+  supabase: {
+    url: string;
+    secretKey: string;
+  };
+  tavily: {
+    apiKey: string;
+  };
+}
 
-export function getConfig() {
+export function getConfig(): Config {
   const required = [
     'DISCORD_BOT_TOKEN',
     'DISCORD_CLIENT_ID',
+    'PICOVOICE_ACCESS_KEY',
+    'OPENAI_API_KEY',
   ] as const;
 
   for (const key of required) {
@@ -18,22 +39,18 @@ export function getConfig() {
       clientId: process.env.DISCORD_CLIENT_ID!,
     },
     picovoice: {
-      accessKey: process.env.PICOVOICE_ACCESS_KEY ?? '',
+      accessKey: process.env.PICOVOICE_ACCESS_KEY!,
     },
-    deepgram: {
-      apiKey: process.env.DEEPGRAM_API_KEY ?? '',
-    },
-    elevenlabs: {
-      apiKey: process.env.ELEVENLABS_API_KEY ?? '',
-      voiceId: process.env.ELEVENLABS_VOICE_ID ?? '',
-    },
-    llm: {
-      anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',
-      openaiKey: process.env.OPENAI_API_KEY ?? '',
+    openai: {
+      apiKey: process.env.OPENAI_API_KEY!,
+      realtimeVoice: process.env.OPENAI_REALTIME_VOICE ?? 'ash',
     },
     supabase: {
       url: process.env.SUPABASE_URL ?? '',
-      serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY ?? '',
+      secretKey: process.env.SUPABASE_SECRET_KEY ?? '',
+    },
+    tavily: {
+      apiKey: process.env.TAVILY_API_KEY ?? '',
     },
   };
 }

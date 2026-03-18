@@ -1,6 +1,13 @@
-import { Client, GatewayIntentBits } from 'discord.js';
+import { Client, GatewayIntentBits, ChatInputCommandInteraction, GuildMember } from 'discord.js';
 
-export async function createBot(): Promise<Client> {
+import { registerCommands } from './commands';
+import { VoiceManager } from './voice';
+import { log } from '../utils/logger';
+import type { Config } from '../utils/config';
+
+const voiceManagers = new Map<string, VoiceManager>();
+
+export async function createBot(config: Config, keywordPath: string): Promise<Client> {
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
@@ -10,12 +17,102 @@ export async function createBot(): Promise<Client> {
     ],
   });
 
-  client.once('ready', () => {
-    console.log(`Logged in as ${client.user?.tag}`);
+  client.once('ready', async () => {
+    log('bot', `Logged in as ${client.user?.tag}`);
+    await registerCommands(config.discord.clientId, config.discord.token);
   });
 
-  // TODO: Register slash commands
-  // TODO: Handle voice state updates
+  client.on('interactionCreate', async (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+
+    const guildId = interaction.guildId;
+    if (!guildId) {
+      await interaction.reply({ content: 'This command can only be used in a server.', ephemeral: true });
+      return;
+    }
+
+    try {
+      switch (interaction.commandName) {
+        case 'join':
+          await handleJoin(interaction, config, keywordPath);
+          break;
+        case 'leave':
+          await handleLeave(interaction);
+          break;
+        default:
+          await interaction.reply({ content: 'Unknown command.', ephemeral: true });
+      }
+    } catch (err) {
+      log('bot', `Command error: ${err}`);
+      const msg = err instanceof Error ? err.message : 'Something went wrong.';
+      if (interaction.replied || interaction.deferred) {
+        await interaction.followUp({ content: msg, ephemeral: true }).catch(() => {});
+      } else {
+        await interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
+      }
+    }
+  });
+
+  client.on('voiceStateUpdate', (oldState, newState) => {
+    const guildId = oldState.guild.id;
+    const vm = voiceManagers.get(guildId);
+    if (!vm) return;
+
+    // User left the voice channel — clean up their pipeline
+    if (oldState.channelId && !newState.channelId && oldState.member) {
+      vm.removeUser(oldState.member.id);
+    }
+
+    // Bot was disconnected — clean up everything
+    if (oldState.member?.id === client.user?.id && oldState.channelId && !newState.channelId) {
+      log('bot', 'Bot was disconnected from voice channel');
+      vm.leave();
+      voiceManagers.delete(guildId);
+    }
+  });
 
   return client;
+}
+
+async function handleJoin(
+  interaction: ChatInputCommandInteraction,
+  config: Config,
+  keywordPath: string,
+): Promise<void> {
+  const member = interaction.member as GuildMember;
+  const channel = member.voice.channel;
+
+  if (!channel) {
+    await interaction.reply({ content: 'Join a voice channel first.', ephemeral: true });
+    return;
+  }
+
+  const guildId = interaction.guildId!;
+
+  if (voiceManagers.has(guildId)) {
+    await interaction.reply({ content: "I'm already in a voice channel. Use `/leave` first.", ephemeral: true });
+    return;
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+
+  const vm = new VoiceManager(config, keywordPath);
+  await vm.join(channel);
+  voiceManagers.set(guildId, vm);
+
+  await interaction.editReply(`Joined **${channel.name}**. Say "Hey Marathon" to ask a question.`);
+}
+
+async function handleLeave(interaction: ChatInputCommandInteraction): Promise<void> {
+  const guildId = interaction.guildId!;
+  const vm = voiceManagers.get(guildId);
+
+  if (!vm || !vm.isConnected) {
+    await interaction.reply({ content: "I'm not in a voice channel.", ephemeral: true });
+    return;
+  }
+
+  vm.leave();
+  voiceManagers.delete(guildId);
+  await interaction.reply({ content: 'Left the voice channel.', ephemeral: true });
 }
