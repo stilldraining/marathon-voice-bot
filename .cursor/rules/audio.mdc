@@ -1,0 +1,39 @@
+---
+description: "Audio format specs and conversion rules"
+alwaysApply: true
+---
+
+# Audio Formats
+
+## Discord → Bot (receive)
+
+Discord sends per-user Opus-encoded audio.
+- Decoded by prism-media: **48,000 Hz, stereo, signed 16-bit LE PCM**
+- Must resample to **16,000 Hz, mono** for Porcupine and Deepgram
+
+## Porcupine requirements
+
+- **16,000 Hz, mono, signed 16-bit PCM**
+- Process in frames of **512 samples** (32ms per frame)
+- Feed frames via `porcupine.process(frame)` — returns keyword index or -1
+
+## Deepgram requirements
+
+- **16,000 Hz, mono, linear PCM** (or other supported formats)
+- Stream via WebSocket using `live.send(audioBuffer)`
+- Set `endpointing: 300` for silence detection (ms)
+
+## Bot → Discord (playback)
+
+- ElevenLabs can output `pcm_44100` or various MP3/Opus formats
+- For Discord: request **PCM 48kHz** or use `createAudioResource` with FFmpeg transcoding
+- `@discordjs/voice` handles Opus encoding for Discord automatically when using `createAudioResource`
+
+## Resampling
+
+Use FFmpeg for all resampling:
+```
+ffmpeg -f s16le -ar 48000 -ac 2 -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1
+```
+
+Keep the FFmpeg process alive — don't spawn per-utterance.

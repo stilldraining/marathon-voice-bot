@@ -1,0 +1,31 @@
+---
+description: "Tech stack and library conventions for the Marathon voice bot"
+alwaysApply: true
+---
+
+# Stack
+
+Node.js + TypeScript backend. No frontend. No web framework.
+
+| Layer | Library | Notes |
+|-------|---------|-------|
+| Discord | `discord.js` + `@discordjs/voice` | Bot framework + voice channel audio |
+| Audio decode | `@discordjs/opus` + `prism-media` | Opus → PCM decoding |
+| Audio transcode | `ffmpeg-static` | 48kHz stereo → 16kHz mono resampling |
+| Wake word | `@picovoice/porcupine-node` | In-process, zero-cost detection |
+| STT | `@deepgram/sdk` | Nova-3 streaming via WebSocket |
+| TTS | `elevenlabs` | Flash v2.5, streaming output |
+| LLM | `@anthropic-ai/sdk` or `openai` | Claude Sonnet or GPT-4o-mini |
+| Config | `dotenv` | .env file, never hardcode secrets |
+| Dev | `tsx` | TypeScript execution for dev mode |
+
+## Conventions
+
+- All source in `src/`. Entry point is `src/index.ts`.
+- Pipeline components in `src/pipeline/` — one file per stage (wake, stt, llm, tts).
+- Bot/Discord logic in `src/bot/` — commands, voice connection, audio routing.
+- Knowledge/RAG in `src/knowledge/` — wiki scraping, embedding, retrieval.
+- Utilities in `src/utils/` — logging, config, shared types.
+- No `any` types. Everything typed.
+- Use `async/await` throughout. No callback patterns.
+- Streaming everywhere possible — don't buffer full responses.

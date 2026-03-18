@@ -1,0 +1,16 @@
+{
+  "name": "marathon-voice-bot",
+  "version": "0.1.0",
+  "description": "Discord voice bot — domain-expert AI assistant for Marathon",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "lint": "eslint src/",
+    "type-check": "tsc --noEmit"
+  },
+  "keywords": ["discord", "voice", "ai", "marathon"],
+  "license": "UNLICENSED",
+  "private": true
+}

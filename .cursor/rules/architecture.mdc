@@ -1,0 +1,41 @@
+---
+description: "Architecture patterns — pipeline states, streaming, error handling"
+alwaysApply: true
+---
+
+# Architecture
+
+## Pipeline States
+
+The bot operates as a state machine:
+
+1. **Idle** — Porcupine listening on all subscribed user streams. No API costs.
+2. **Activated** — Wake word detected. Buffering speech, streaming to Deepgram.
+3. **Processing** — Transcript received. LLM generating response.
+4. **Speaking** — TTS audio streaming to Discord. Suppress wake word detection.
+5. **Cooldown** — Brief pause after speaking before returning to Idle.
+
+## Streaming Rules
+
+- STT: stream audio to Deepgram via WebSocket as it arrives. Don't buffer.
+- LLM: stream token-by-token. Split into sentences for TTS.
+- TTS: send each sentence to ElevenLabs as it completes. Don't wait for full LLM response.
+- Playback: pipe TTS audio chunks to Discord AudioPlayer as they arrive.
+
+The goal is sub-1.5s from end of user speech to first bot audio.
+
+## Audio Pipeline
+
+```
+Discord Opus → prism-media decode (48kHz stereo PCM)
+  → FFmpeg resample (16kHz mono PCM)
+  → Porcupine (wake word frames)
+  → On detection: pipe to Deepgram WebSocket
+```
+
+## Error Handling
+
+- If any pipeline stage fails, log the error and return to Idle.
+- Keep Deepgram and ElevenLabs WebSocket connections alive. Reconnect on drop.
+- Discord voice connection: handle disconnects gracefully, auto-rejoin if still in channel.
+- Never crash the process — catch and recover.
