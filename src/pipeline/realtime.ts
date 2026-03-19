@@ -5,7 +5,7 @@ import { getSystemPrompt } from '../knowledge/system-prompt-loader';
 
 const REALTIME_URL = 'wss://api.openai.com/v1/realtime?model=gpt-realtime';
 const CONNECT_TIMEOUT_MS = 10_000;
-const SESSION_TIMEOUT_MS = 30_000;
+const MAX_SESSION_MS = 55 * 60 * 1000; // 55 min (API limit is 60)
 
 export interface RealtimeConfig {
   apiKey: string;
@@ -26,23 +26,25 @@ export interface FunctionCallEvent {
 }
 
 /**
- * OpenAI Realtime API client. Opens a WebSocket, sends PCM16 audio,
- * receives PCM16 response audio. Supports function calling for RAG.
+ * Persistent OpenAI Realtime API session. Opens a WebSocket, streams PCM16
+ * audio continuously, uses server_vad with create_response for fully automatic
+ * turn detection, response generation, and interruption handling.
  *
  * Events:
- *  - 'audio'         (buffer: Buffer)         — 24kHz mono PCM16 response chunk
- *  - 'speaking'                               — first audio chunk of response
- *  - 'done'                                   — response complete
- *  - 'transcript'    (text: string)           — input transcription (if enabled)
- *  - 'function_call' (call: FunctionCallEvent) — model wants to call a tool
- *  - 'error'         (err: Error)             — error
+ *  - 'audio'          (buffer: Buffer)          — 24kHz mono PCM16 response chunk
+ *  - 'speaking'                                 — first audio chunk of a response
+ *  - 'done'                                     — response complete (no pending tool calls)
+ *  - 'interrupted'                              — server detected speech during response
+ *  - 'transcript'     (text: string)            — input transcription
+ *  - 'function_call'  (call: FunctionCallEvent) — model wants to call a tool
+ *  - 'error'          (err: Error)              — error
  */
 export class RealtimeSession extends EventEmitter {
   private ws: WebSocket | null = null;
   private config: RealtimeConfig;
-  private sessionTimeout: ReturnType<typeof setTimeout> | null = null;
-  private responseAudioChunks: Buffer[] = [];
+  private maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
   private firstAudioEmitted = false;
+  private isSpeaking = false;
 
   constructor(config: RealtimeConfig) {
     super();
@@ -94,11 +96,15 @@ export class RealtimeSession extends EventEmitter {
         clearTimeout(timeout);
         log('realtime', `WebSocket closed (${code}): ${reason}`);
         this.ws = null;
-        this.clearSessionTimeout();
+        this.clearMaxSessionTimer();
       });
     });
   }
 
+  /**
+   * Stream a chunk of 24kHz mono PCM16 audio to the API.
+   * Called continuously while the active user's audio is flowing.
+   */
   sendAudio(pcm16_24k: Buffer): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
@@ -106,38 +112,6 @@ export class RealtimeSession extends EventEmitter {
       type: 'input_audio_buffer.append',
       audio: pcm16_24k.toString('base64'),
     }));
-  }
-
-  /**
-   * Commit the audio buffer and request a response.
-   * Mirrors the reference implementation's batch approach.
-   */
-  commitAndRespond(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-
-    this.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
-    this.ws.send(JSON.stringify({ type: 'response.create' }));
-    log('realtime', 'Audio committed — response requested');
-  }
-
-  close(): void {
-    this.clearSessionTimeout();
-
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // already closed
-      }
-      this.ws = null;
-    }
-
-    this.responseAudioChunks = [];
-    this.firstAudioEmitted = false;
-  }
-
-  get isConnected(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   /**
@@ -159,6 +133,41 @@ export class RealtimeSession extends EventEmitter {
     log('realtime', `Tool result sent for call ${callId} — requesting response`);
   }
 
+  /**
+   * Manually cancel the in-flight response (used when another user
+   * interrupts via wake word — server VAD won't catch that since
+   * we only stream the active user's audio).
+   */
+  cancelResponse(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+    this.isSpeaking = false;
+    this.firstAudioEmitted = false;
+    this.ws.send(JSON.stringify({ type: 'response.cancel' }));
+    this.ws.send(JSON.stringify({ type: 'output_audio_buffer.clear' }));
+    log('realtime', 'Manually cancelled response');
+  }
+
+  close(): void {
+    this.clearMaxSessionTimer();
+
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // already closed
+      }
+      this.ws = null;
+    }
+
+    this.firstAudioEmitted = false;
+    this.isSpeaking = false;
+  }
+
+  get isConnected(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
   private configureSession(): void {
     if (!this.ws) return;
 
@@ -171,7 +180,12 @@ export class RealtimeSession extends EventEmitter {
       input_audio_transcription: {
         model: 'gpt-4o-mini-transcribe',
       },
-      turn_detection: null,
+      turn_detection: {
+        type: 'server_vad',
+        create_response: true,
+        interrupt_response: true,
+        silence_duration_ms: 400,
+      },
     };
 
     if (this.config.tools && this.config.tools.length > 0) {
@@ -190,13 +204,13 @@ export class RealtimeSession extends EventEmitter {
       session: sessionConfig,
     }));
 
-    this.sessionTimeout = setTimeout(() => {
-      log('realtime', 'Session timeout — closing');
+    this.maxSessionTimer = setTimeout(() => {
+      log('realtime', 'Max session duration reached (55min) — closing');
       this.close();
-      this.emit('done');
-    }, SESSION_TIMEOUT_MS);
+      this.emit('error', new Error('Session duration limit reached'));
+    }, MAX_SESSION_MS);
 
-    log('realtime', 'Session configured (manual turn detection, voice: ' + (this.config.voice || 'ash') + ')');
+    log('realtime', `Session configured (server_vad, create_response: true, voice: ${this.config.voice || 'ash'})`);
   }
 
   private handleEvent(event: any): void {
@@ -206,30 +220,39 @@ export class RealtimeSession extends EventEmitter {
         break;
 
       case 'session.updated':
-        log('realtime', `Session updated — tools: ${JSON.stringify(event.session?.tools?.map((t: any) => t.name) ?? [])}, tool_choice: ${event.session?.tool_choice ?? 'not set'}`);
+        log('realtime', `Session updated — turn_detection: ${event.session?.turn_detection?.type ?? 'none'}, tools: ${JSON.stringify(event.session?.tools?.map((t: any) => t.name) ?? [])}`);
         break;
 
       case 'input_audio_buffer.speech_started':
-        log('realtime', 'Speech detected by VAD');
+        log('realtime', `Speech detected by server VAD (item: ${event.item_id})`);
+        if (this.isSpeaking) {
+          log('realtime', 'User interrupted during response — server will auto-cancel');
+          this.isSpeaking = false;
+          this.firstAudioEmitted = false;
+          this.emit('interrupted');
+        }
         break;
 
       case 'input_audio_buffer.speech_stopped':
-        log('realtime', 'Speech ended (VAD)');
+        log('realtime', 'Speech ended (server VAD)');
+        break;
+
+      case 'input_audio_buffer.committed':
+        log('realtime', `Audio committed (item: ${event.item_id})`);
         break;
 
       case 'response.created':
         log('realtime', 'Generating response...');
-        this.responseAudioChunks = [];
         this.firstAudioEmitted = false;
         break;
 
       case 'response.audio.delta':
         if (event.delta) {
           const audioBuffer = Buffer.from(event.delta, 'base64');
-          this.responseAudioChunks.push(audioBuffer);
 
           if (!this.firstAudioEmitted) {
             this.firstAudioEmitted = true;
+            this.isSpeaking = true;
             this.emit('speaking');
             log('realtime', 'First audio chunk received');
           }
@@ -239,10 +262,11 @@ export class RealtimeSession extends EventEmitter {
         break;
 
       case 'response.audio.done':
-        log('realtime', `Audio complete (${this.responseAudioChunks.length} chunks)`);
+        log('realtime', 'Audio stream complete');
         break;
 
       case 'response.done': {
+        this.isSpeaking = false;
         const hasToolCalls = event.response?.output?.some(
           (item: any) => item.type === 'function_call'
         );
@@ -254,6 +278,16 @@ export class RealtimeSession extends EventEmitter {
         }
         break;
       }
+
+      case 'response.cancelled':
+        log('realtime', 'Response cancelled (interrupted)');
+        this.isSpeaking = false;
+        this.firstAudioEmitted = false;
+        break;
+
+      case 'output_audio_buffer.cleared':
+        log('realtime', 'Output audio buffer cleared (conversation truncated to played audio)');
+        break;
 
       case 'response.function_call_arguments.done':
         log('realtime', `Function call: ${event.name}(${event.arguments})`);
@@ -276,23 +310,32 @@ export class RealtimeSession extends EventEmitter {
         this.emit('error', new Error(event.error?.message || 'Unknown Realtime API error'));
         break;
 
+      case 'conversation.item.created':
+      case 'response.output_item.added':
+      case 'response.output_item.done':
+      case 'response.content_part.added':
+      case 'response.content_part.done':
+      case 'response.text.delta':
+      case 'response.text.done':
+      case 'conversation.item.truncated':
+        break;
+
       default:
         log('realtime', `Event: ${event.type}`);
         break;
     }
   }
 
-  private clearSessionTimeout(): void {
-    if (this.sessionTimeout) {
-      clearTimeout(this.sessionTimeout);
-      this.sessionTimeout = null;
+  private clearMaxSessionTimer(): void {
+    if (this.maxSessionTimer) {
+      clearTimeout(this.maxSessionTimer);
+      this.maxSessionTimer = null;
     }
   }
 }
 
 /**
  * Convert 24kHz mono PCM16 to 48kHz stereo PCM16 for Discord playback.
- * Adapted from Emmanuek5/openai-realtime-discordbot.
  */
 export function convert24kMonoTo48kStereo(input: Buffer): Buffer {
   const inputSamples = input.length / 2;

@@ -7,11 +7,46 @@ import { searchLiveInfo } from '../knowledge/live-search';
 import { log, timer } from '../utils/logger';
 import type { Config } from '../utils/config';
 
-export type PipelineState = 'idle' | 'activated' | 'speaking' | 'cooldown';
+/**
+ * State machine:
+ *   idle → connecting (wake word detected)
+ *   connecting → active (WS connected, audio streaming)
+ *   active → speaking (first response audio chunk)
+ *   speaking → active (response done, or user barge-in)
+ *   active → idle (idle timeout — no user audio for 8s)
+ *   any → idle (error, user left, another user wake-word)
+ *
+ * The API handles turn detection and response creation via server_vad
+ * with create_response: true. We just keep audio flowing and manage
+ * local playback.
+ */
+export type PipelineState = 'idle' | 'connecting' | 'active' | 'speaking';
 
 const MAX_QUEUE_DEPTH = 3;
-const COOLDOWN_MS = 500;
 const STALE_THRESHOLD_MS = 60_000;
+
+/** Minimum RMS energy in a PCM16 chunk to count as speech for barge-in. */
+const BARGEIN_ENERGY_THRESHOLD = 600;
+
+/**
+ * 10ms of 24kHz mono PCM16 silence (240 samples * 2 bytes = 480 bytes).
+ * Sent to the API when the user stops speaking so server_vad sees the
+ * silence it needs to fire speech_stopped. Discord only sends opus packets
+ * during voice activity, so without this the VAD hangs forever.
+ */
+const SILENCE_CHUNK = Buffer.alloc(480);
+const SILENCE_PAD_INTERVAL_MS = 20;
+const SILENCE_PAD_DELAY_MS = 80;
+
+function pcmRmsEnergy(buf: Buffer): number {
+  let sum = 0;
+  const samples = buf.length >> 1;
+  for (let i = 0; i < buf.length - 1; i += 2) {
+    const s = buf.readInt16LE(i);
+    sum += s * s;
+  }
+  return Math.sqrt(sum / samples);
+}
 
 interface QueueEntry {
   userId: string;
@@ -22,8 +57,10 @@ export interface OrchestratorDeps {
   config: Config;
   player: AudioPlayer;
   playTone: (type: ToneType) => Promise<void>;
-  pauseDetectors: () => void;
-  resumeDetectors: () => void;
+  pauseDetector: (userId: string) => void;
+  resumeDetector: (userId: string) => void;
+  pauseAllDetectors: () => void;
+  resumeAllDetectors: () => void;
 }
 
 function getTools(config: Config): RealtimeTool[] {
@@ -57,6 +94,16 @@ function getTools(config: Config): RealtimeTool[] {
     });
   }
 
+  tools.push({
+    name: 'end_conversation',
+    description: 'End the current conversation and go silent. Use when the user dismisses you — e.g. "stop talking", "shut up", "go away", "be quiet", "that\'s all", "thanks bye", "we\'re done". After calling this you will not speak again until the user says "Hey Relay".',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+    },
+  });
+
   return tools;
 }
 
@@ -68,6 +115,13 @@ export class Orchestrator {
   private session: RealtimeSession | null = null;
   private responseStream: PassThrough | null = null;
   private audioBuffer: Buffer[] = [];
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private e2eTimer: (() => void) | null = null;
+  private streamedChunks = 0;
+  private streamedBytes = 0;
+  private bargeinTriggered = false;
+  private silenceInterval: ReturnType<typeof setInterval> | null = null;
+  private lastRealAudioTime = 0;
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -81,9 +135,20 @@ export class Orchestrator {
     return this.queue.length;
   }
 
+
   async handleWakeDetection(userId: string): Promise<void> {
     if (this.state === 'idle') {
-      await this.activate(userId);
+      await this.startSession(userId);
+    } else if (this.state === 'speaking' && userId !== this.activeUserId) {
+      log('orchestrator', `User ${userId} interrupted via wake word during response`);
+      this.stopPlayback();
+      this.session?.cancelResponse();
+      this.closeSession();
+      await this.startSession(userId);
+    } else if (this.state === 'active' && userId !== this.activeUserId) {
+      log('orchestrator', `New user ${userId} taking over active session`);
+      this.closeSession();
+      await this.startSession(userId);
     } else if (this.queue.length < MAX_QUEUE_DEPTH) {
       this.queue.push({ userId, detectedAt: Date.now() });
       log('orchestrator', `Queued user ${userId} (depth: ${this.queue.length})`);
@@ -104,102 +169,157 @@ export class Orchestrator {
   }
 
   /**
-   * Buffer 24kHz mono PCM16 audio from the user while in Activated state.
+   * Forward 24kHz mono PCM16 audio from a user.
+   * Audio flows continuously to the Realtime API — the API's server_vad
+   * handles turn detection. We detect barge-in locally (audio during
+   * speaking state) to stop the AudioPlayer.
    */
   forwardAudio(userId: string, chunk: Buffer): void {
-    if (this.state === 'activated' && this.activeUserId === userId) {
-      this.audioBuffer.push(chunk);
-    }
-  }
+    if (userId !== this.activeUserId) return;
 
-  /**
-   * Called by VoiceManager when the active user stops speaking
-   * (Discord's AfterSilence detection). Sends the buffered audio
-   * to the Realtime API as a batch, then requests a response.
-   */
-  async handleSpeechEnd(userId: string): Promise<void> {
-    if (this.state !== 'activated' || this.activeUserId !== userId) return;
-    if (this.audioBuffer.length === 0) {
-      log('orchestrator', 'Speech ended but no audio buffered, returning to idle');
-      this.returnToIdle();
+    this.lastRealAudioTime = Date.now();
+
+    if (this.state === 'connecting') {
+      this.audioBuffer.push(chunk);
       return;
     }
 
-    const totalBytes = this.audioBuffer.reduce((sum, b) => sum + b.length, 0);
-    log('orchestrator', `Speech ended — ${this.audioBuffer.length} chunks, ${(totalBytes / 1024).toFixed(1)}KB`);
+    const playerBusy = this.deps.player.state.status === AudioPlayerStatus.Playing
+                    || this.deps.player.state.status === AudioPlayerStatus.Buffering;
+    const canBargein = (this.state === 'speaking' || (this.state === 'active' && playerBusy))
+                     && !this.bargeinTriggered;
 
-    const e2eEnd = timer('e2e');
+    if (canBargein) {
+      const energy = pcmRmsEnergy(chunk);
+      if (energy >= BARGEIN_ENERGY_THRESHOLD) {
+        this.bargeinTriggered = true;
+        log('orchestrator', `Barge-in detected (energy ${energy.toFixed(0)}) — stopping playback`);
+        this.stopPlayback();
+        this.transition('active');
+        this.e2eTimer = timer('e2e');
+      }
+    }
+
+    // Reset idle timer on every audio chunk — user is active
+    if (this.state === 'active' || this.state === 'speaking') {
+      this.resetIdleTimer();
+    }
+
+    if (this.session?.isConnected) {
+      this.session.sendAudio(chunk);
+      this.streamedChunks++;
+      this.streamedBytes += chunk.length;
+      if (this.streamedChunks % 100 === 0) {
+        log('orchestrator', `Streamed ${this.streamedChunks} chunks (${(this.streamedBytes / 1024).toFixed(1)}KB) to API`);
+      }
+    }
+  }
+
+  destroy(): void {
+    this.closeSession();
+    this.clearIdleTimer();
+    this.responseStream = null;
+    this.audioBuffer = [];
+    this.queue = [];
+    this.state = 'idle';
+    this.activeUserId = null;
+  }
+
+  // -- Session lifecycle --
+
+  private async startSession(userId: string): Promise<void> {
+    this.transition('connecting');
+    this.activeUserId = userId;
+    this.audioBuffer = [];
+    this.streamedChunks = 0;
+    this.streamedBytes = 0;
+    this.clearIdleTimer();
+
+    log('orchestrator', `Starting session for user ${userId}`);
+
+    this.deps.pauseDetector(userId);
+    this.deps.playTone('confirmation').catch(() => {});
+    this.e2eTimer = timer('e2e');
 
     try {
-      const apiKey = this.deps.config.openai.apiKey;
-      if (!apiKey) throw new Error('OPENAI_API_KEY is required');
-
       const tools = getTools(this.deps.config);
       const realtimeConfig: RealtimeConfig = {
-        apiKey,
+        apiKey: this.deps.config.openai.apiKey,
         voice: this.deps.config.openai.realtimeVoice || 'ash',
         tools: tools.length > 0 ? tools : undefined,
       };
 
       const session = new RealtimeSession(realtimeConfig);
-
-      session.on('speaking', () => {
-        e2eEnd();
-        log('orchestrator', 'AI speaking — pausing detectors');
-        this.transition('speaking');
-        this.deps.pauseDetectors();
-        this.startResponsePlayback();
-      });
-
-      session.on('audio', (audioChunk: Buffer) => {
-        const discordPcm = convert24kMonoTo48kStereo(audioChunk);
-        if (this.responseStream && !this.responseStream.destroyed) {
-          this.responseStream.write(discordPcm);
-        }
-      });
-
-      session.on('done', () => {
-        log('orchestrator', 'Response complete');
-        this.finishResponsePlayback();
-      });
-
-      session.on('function_call', (call: FunctionCallEvent) => {
-        this.handleFunctionCall(call).catch((err) => {
-          log('orchestrator', `Function call error: ${err}`);
-        });
-      });
-
-      session.on('error', (err: Error) => {
-        log('orchestrator', `Realtime error: ${err.message}`);
-        this.deps.playTone('error').catch(() => {});
-        this.cleanupSession();
-        this.enterCooldown();
-      });
+      this.attachSessionListeners(session);
 
       await session.connect();
       this.session = session;
 
-      const combined = Buffer.concat(this.audioBuffer);
-      this.audioBuffer = [];
-      session.sendAudio(combined);
-      session.commitAndRespond();
+      if (this.audioBuffer.length > 0) {
+        const combined = Buffer.concat(this.audioBuffer);
+        this.audioBuffer = [];
+        session.sendAudio(combined);
+        log('orchestrator', `Flushed ${(combined.length / 1024).toFixed(1)}KB buffered audio`);
+      }
 
-      log('orchestrator', `Sent ${(combined.length / 1024).toFixed(1)}KB audio to Realtime API — waiting for response`);
+      this.transition('active');
+      this.resetIdleTimer();
+      this.startSilencePadding();
+      log('orchestrator', 'Session active — streaming audio + silence padding, server_vad listening');
     } catch (err) {
-      log('orchestrator', `Failed to start Realtime session: ${err}`);
+      log('orchestrator', `Failed to open session: ${err}`);
       this.audioBuffer = [];
       await this.deps.playTone('error');
       this.returnToIdle();
     }
   }
 
-  destroy(): void {
-    this.cleanupSession();
-    this.responseStream = null;
-    this.audioBuffer = [];
-    this.queue = [];
-    this.state = 'idle';
-    this.activeUserId = null;
+  private attachSessionListeners(session: RealtimeSession): void {
+    session.on('speaking', () => {
+      if (this.e2eTimer) {
+        this.e2eTimer();
+        this.e2eTimer = null;
+      }
+      this.clearIdleTimer();
+      log('orchestrator', 'AI speaking');
+      this.transition('speaking');
+      this.startResponsePlayback();
+    });
+
+    session.on('audio', (audioChunk: Buffer) => {
+      const discordPcm = convert24kMonoTo48kStereo(audioChunk);
+      if (this.responseStream && !this.responseStream.destroyed) {
+        this.responseStream.write(discordPcm);
+      }
+    });
+
+    session.on('interrupted', () => {
+      log('orchestrator', 'Server VAD detected interruption');
+      this.stopPlayback();
+      this.transition('active');
+      this.resetIdleTimer();
+      this.e2eTimer = timer('e2e');
+    });
+
+    session.on('done', () => {
+      log('orchestrator', 'Response complete');
+      this.finishResponsePlayback();
+      this.transition('active');
+      this.resetIdleTimer();
+    });
+
+    session.on('function_call', (call: FunctionCallEvent) => {
+      this.clearIdleTimer();
+      this.handleFunctionCall(call).catch((err) => {
+        log('orchestrator', `Function call error: ${err}`);
+      });
+    });
+
+    session.on('error', (err: Error) => {
+      log('orchestrator', `Session error: ${err.message}`);
+      this.deps.playTone('error').catch(() => {});
+      this.abort();
+    });
   }
 
   // -- Function call routing --
@@ -262,24 +382,24 @@ export class Orchestrator {
         break;
       }
 
+      case 'end_conversation': {
+        log('orchestrator', 'Model called end_conversation — dismissing');
+        this.stopPlayback();
+        this.closeSession();
+        this.returnToIdle();
+        return;
+      }
+
       default:
         log('orchestrator', `Unknown function: ${call.name}`);
         this.session.sendToolResult(call.callId, `Unknown function: ${call.name}`);
     }
   }
 
-  // -- State machine --
-
-  private async activate(userId: string): Promise<void> {
-    this.transition('activated');
-    this.activeUserId = userId;
-    this.audioBuffer = [];
-    log('orchestrator', `Activated for user ${userId} — listening for question`);
-
-    await this.deps.playTone('confirmation');
-  }
+  // -- Playback --
 
   private startResponsePlayback(): void {
+    this.bargeinTriggered = false;
     this.responseStream = new PassThrough();
 
     const resource = createAudioResource(this.responseStream, {
@@ -291,74 +411,114 @@ export class Orchestrator {
     this.deps.player.play(resource);
   }
 
+  private stopPlayback(): void {
+    if (this.responseStream && !this.responseStream.destroyed) {
+      this.responseStream.destroy();
+      this.responseStream = null;
+    }
+    this.deps.player.stop(true);
+    log('orchestrator', 'Playback stopped');
+  }
+
   private finishResponsePlayback(): void {
     if (this.responseStream && !this.responseStream.destroyed) {
       this.responseStream.end();
       this.responseStream = null;
     }
 
-    this.cleanupSession();
-
-    if (this.state !== 'speaking') {
-      this.enterCooldown();
-      return;
+    if (this.deps.player.state.status === AudioPlayerStatus.Playing) {
+      const onIdle = () => {
+        this.deps.player.off(AudioPlayerStatus.Idle, onIdle);
+      };
+      this.deps.player.once(AudioPlayerStatus.Idle, onIdle);
     }
-
-    const onIdle = () => {
-      this.deps.player.off(AudioPlayerStatus.Idle, onIdle);
-      this.enterCooldown();
-    };
-    this.deps.player.on(AudioPlayerStatus.Idle, onIdle);
-
-    setTimeout(() => {
-      this.deps.player.off(AudioPlayerStatus.Idle, onIdle);
-      if (this.state === 'speaking') {
-        this.enterCooldown();
-      }
-    }, 15_000);
   }
 
-  private cleanupSession(): void {
+  // -- Silence padding --
+  // Discord only sends opus packets during voice activity. The server VAD
+  // needs continuous audio (including silence) to detect speech_stopped.
+  // Without this, the VAD hangs in "speech detected" state forever.
+
+  private startSilencePadding(): void {
+    this.stopSilencePadding();
+    this.lastRealAudioTime = Date.now();
+
+    this.silenceInterval = setInterval(() => {
+      if (!this.session?.isConnected) return;
+      if (this.state !== 'active' && this.state !== 'speaking') return;
+
+      const elapsed = Date.now() - this.lastRealAudioTime;
+      if (elapsed >= SILENCE_PAD_DELAY_MS) {
+        this.session.sendAudio(SILENCE_CHUNK);
+      }
+    }, SILENCE_PAD_INTERVAL_MS);
+  }
+
+  private stopSilencePadding(): void {
+    if (this.silenceInterval) {
+      clearInterval(this.silenceInterval);
+      this.silenceInterval = null;
+    }
+  }
+
+  // -- Idle timer --
+
+  private resetIdleTimer(): void {
+    this.clearIdleTimer();
+    const ms = this.deps.config.idle.timeoutMs;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.state === 'active') {
+        log('orchestrator', `${ms}ms idle — closing session`);
+        this.closeSession();
+        this.processQueue();
+      }
+    }, ms);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  // -- State machine --
+
+  private processQueue(): void {
+    while (this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      if (Date.now() - next.detectedAt > STALE_THRESHOLD_MS) {
+        log('orchestrator', `Discarding stale queue entry for user ${next.userId}`);
+        continue;
+      }
+      log('orchestrator', `Dequeuing user ${next.userId}`);
+      this.startSession(next.userId);
+      return;
+    }
+    this.returnToIdle();
+  }
+
+  private closeSession(): void {
+    this.stopSilencePadding();
     if (this.session) {
       this.session.removeAllListeners();
       this.session.close();
       this.session = null;
     }
     this.audioBuffer = [];
-  }
-
-  private enterCooldown(): void {
-    this.transition('cooldown');
-    this.activeUserId = null;
-
-    setTimeout(() => {
-      while (this.queue.length > 0) {
-        const next = this.queue.shift()!;
-        if (Date.now() - next.detectedAt > STALE_THRESHOLD_MS) {
-          log('orchestrator', `Discarding stale queue entry for user ${next.userId}`);
-          continue;
-        }
-        log('orchestrator', `Dequeuing user ${next.userId}`);
-        this.activate(next.userId);
-        return;
-      }
-
-      this.returnToIdle();
-    }, COOLDOWN_MS);
+    this.clearIdleTimer();
   }
 
   private returnToIdle(): void {
     this.transition('idle');
     this.activeUserId = null;
-    this.deps.resumeDetectors();
+    this.deps.resumeAllDetectors();
   }
 
   private abort(): void {
-    this.cleanupSession();
-    if (this.responseStream && !this.responseStream.destroyed) {
-      this.responseStream.end();
-      this.responseStream = null;
-    }
+    this.stopPlayback();
+    this.closeSession();
     this.returnToIdle();
   }
 

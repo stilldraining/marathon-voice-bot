@@ -17,6 +17,9 @@ export interface Config {
   tavily: {
     apiKey: string;
   };
+  idle: {
+    timeoutMs: number;
+  };
 }
 
 export function getConfig(): Config {
@@ -51,6 +54,9 @@ export function getConfig(): Config {
     },
     tavily: {
       apiKey: process.env.TAVILY_API_KEY ?? '',
+    },
+    idle: {
+      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '8000', 10),
     },
   };
 }

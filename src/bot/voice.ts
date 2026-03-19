@@ -55,8 +55,6 @@ interface UserPipeline {
   wakeDetector: WakeWordDetector;
 }
 
-const SILENCE_TIMEOUT_MS = 1500;
-
 export class VoiceManager {
   private connection: VoiceConnection | null = null;
   private player: AudioPlayer;
@@ -64,7 +62,6 @@ export class VoiceManager {
   private config: Config;
   private keywordPath: string;
   private orchestrator: Orchestrator;
-  private silenceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(config: Config, keywordPath: string) {
     this.config = config;
@@ -82,8 +79,10 @@ export class VoiceManager {
       config,
       player: this.player,
       playTone: (type) => this.playTone(type),
-      pauseDetectors: () => this.pauseAllDetectors(),
-      resumeDetectors: () => this.resumeAllDetectors(),
+      pauseDetector: (userId) => this.pauseDetector(userId),
+      resumeDetector: (userId) => this.resumeDetector(userId),
+      pauseAllDetectors: () => this.pauseAllDetectors(),
+      resumeAllDetectors: () => this.resumeAllDetectors(),
     });
   }
 
@@ -129,6 +128,16 @@ export class VoiceManager {
 
   get queueDepth(): number {
     return this.orchestrator.queueDepth;
+  }
+
+  pauseDetector(userId: string): void {
+    const pipeline = this.userPipelines.get(userId);
+    if (pipeline) pipeline.wakeDetector.pause();
+  }
+
+  resumeDetector(userId: string): void {
+    const pipeline = this.userPipelines.get(userId);
+    if (pipeline) pipeline.wakeDetector.resume();
   }
 
   pauseAllDetectors(): void {
@@ -179,29 +188,6 @@ export class VoiceManager {
       if (!this.userPipelines.has(userId)) {
         this.subscribeToUser(connection, userId);
       }
-
-      // Cancel any pending silence timer — user is still talking
-      const existing = this.silenceTimers.get(userId);
-      if (existing) {
-        clearTimeout(existing);
-        this.silenceTimers.delete(userId);
-      }
-    });
-
-    connection.receiver.speaking.on('end', (userId: string) => {
-      if (this.orchestrator.currentState !== 'activated') return;
-
-      // Start silence timer — if user doesn't speak again within SILENCE_TIMEOUT_MS,
-      // consider their utterance finished and send it to the API
-      const timer = setTimeout(() => {
-        this.silenceTimers.delete(userId);
-        log('voice', `Silence timeout for user ${userId} — treating as speech end`);
-        this.orchestrator.handleSpeechEnd(userId).catch((err) => {
-          log('voice', `handleSpeechEnd error: ${err}`);
-        });
-      }, SILENCE_TIMEOUT_MS);
-
-      this.silenceTimers.set(userId, timer);
     });
   }
 
@@ -230,7 +216,6 @@ export class VoiceManager {
 
     opusStream.pipe(opusDecoder);
 
-    // Tee the decoded PCM to both resamplers
     opusDecoder.on('data', (chunk: Buffer) => {
       if (resampler16k.stdin && !resampler16k.stdin.destroyed) {
         resampler16k.stdin.write(chunk);
@@ -245,7 +230,7 @@ export class VoiceManager {
       wakeDetector.processAudio(chunk);
     });
 
-    // 24kHz output → Realtime API (via orchestrator)
+    // 24kHz output → Realtime API (via orchestrator — streamed continuously)
     resampler24k.stdout!.on('data', (chunk: Buffer) => {
       this.orchestrator.forwardAudio(userId, chunk);
     });
