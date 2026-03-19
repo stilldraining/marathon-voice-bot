@@ -2,6 +2,7 @@ import {
   joinVoiceChannel,
   VoiceConnection,
   VoiceConnectionStatus,
+  VoiceConnectionDisconnectReason,
   entersState,
   EndBehaviorType,
   AudioPlayer,
@@ -105,7 +106,44 @@ export class VoiceManager {
     connection.subscribe(this.player);
     this.connection = connection;
 
+    this.setupConnectionStateListeners(connection);
     this.setupSpeakingListeners(connection);
+  }
+
+  private setupConnectionStateListeners(connection: VoiceConnection): void {
+    connection.on('stateChange', async (_oldState, newState) => {
+      if (newState.status === VoiceConnectionStatus.Disconnected) {
+        if (
+          newState.reason === VoiceConnectionDisconnectReason.WebSocketClose &&
+          newState.closeCode === 4014
+        ) {
+          // Bot was moved or disconnected by a moderator — don't reconnect
+          log('voice', 'Disconnected by server (4014) — destroying connection');
+          connection.destroy();
+          return;
+        }
+
+        // Attempt reconnect for transient disconnects
+        try {
+          log('voice', 'Voice connection disconnected — attempting reconnect...');
+          await Promise.race([
+            entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+            entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
+          ]);
+          log('voice', 'Voice connection reconnecting...');
+        } catch {
+          log('voice', 'Reconnect failed — destroying connection');
+          if (connection.state.status !== VoiceConnectionStatus.Destroyed) {
+            connection.destroy();
+          }
+        }
+      } else if (newState.status === VoiceConnectionStatus.Destroyed) {
+        log('voice', 'Voice connection destroyed — cleaning up');
+        this.orchestrator.destroy();
+        this.cleanupAllUsers();
+        this.connection = null;
+      }
+    });
   }
 
   leave(): void {
@@ -128,6 +166,14 @@ export class VoiceManager {
 
   get queueDepth(): number {
     return this.orchestrator.queueDepth;
+  }
+
+  get channelId(): string | null {
+    return this.connection?.joinConfig?.channelId ?? null;
+  }
+
+  getStats() {
+    return this.orchestrator.getStats();
   }
 
   pauseDetector(userId: string): void {

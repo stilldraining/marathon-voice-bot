@@ -611,7 +611,7 @@ Generate tones programmatically as PCM sine waves. No external audio files neede
 Listen for `voiceStateUpdate` events to:
 - Detect when a user leaves the channel → unsubscribe their audio stream, remove from queue.
 - Detect when the bot is moved or disconnected → clean up all pipeline state.
-- Detect when the bot is alone in the channel for > 5 minutes → auto-leave (Phase 4).
+- ~~Detect when the bot is alone in the channel for > 5 minutes → auto-leave~~ — removed; bot stays in channel indefinitely.
 
 ---
 
@@ -858,12 +858,12 @@ The key insight: audio streams continuously to the API — the server VAD handle
 - `fly.toml` or `railway.json` (depending on hosting choice)
 
 **Acceptance criteria:**
-- [ ] `/status` returns current state, queue depth, uptime, average latency
-- [ ] Bot recovers from Discord voice disconnection (rejoin or clean exit)
-- [ ] Bot recovers from Realtime API transient errors (retry once, then abort gracefully)
-- [ ] Latency metrics are logged per-request in structured format
-- [ ] Auto-leave if bot is alone in channel for > 5 minutes
-- [ ] Bot deploys to a persistent host and stays online across restarts
+- [x] `/status` returns current state, queue depth, uptime, average latency
+- [x] Bot recovers from Discord voice disconnection (rejoin or clean exit)
+- [x] Bot recovers from Realtime API transient errors (retry once, then abort gracefully)
+- [x] Latency metrics are logged per-request in structured format
+- [x] ~~Auto-leave if bot is alone in channel for > 5 minutes~~ — removed; bot stays in channel indefinitely (no cost when idle, just Porcupine)
+- [x] Bot deploys to a persistent host and stays online across restarts (Dockerfile ready)
 - [ ] Average end-to-end latency < 1.0 s over 20 test queries
 - [ ] No memory leaks over a 2-hour session (monitor heap usage)
 

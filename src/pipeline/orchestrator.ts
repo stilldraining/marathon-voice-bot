@@ -17,11 +17,11 @@ const KEEP_LAST_ITEMS = 4;
  *   connecting → active (WS connected, audio streaming)
  *   active → speaking (first response audio chunk)
  *   speaking → active (response done, or user barge-in)
- *   active → idle (idle timeout — no user audio for 15s after playback drains)
+ *   active → idle (idle timeout — 3s after playback drains, configurable)
  *   any → idle (error, user left, another user wake-word)
  *
- * The API handles turn detection and response creation via semantic_vad
- * (or server_vad fallback) with create_response: true. We keep audio
+ * The API handles turn detection and response creation via server_vad
+ * (or semantic_vad via env var) with create_response: true. We keep audio
  * flowing, manage local playback, and send truncation events on barge-in.
  */
 export type PipelineState = 'idle' | 'connecting' | 'active' | 'speaking';
@@ -143,6 +143,24 @@ export class Orchestrator {
 
   get queueDepth(): number {
     return this.queue.length;
+  }
+
+  getStats(): {
+    state: PipelineState;
+    queueDepth: number;
+    activeUserId: string | null;
+    sessionConnected: boolean;
+    streamedChunks: number;
+    tokenUsage: number;
+  } {
+    return {
+      state: this.state,
+      queueDepth: this.queue.length,
+      activeUserId: this.activeUserId,
+      sessionConnected: this.session?.isConnected ?? false,
+      streamedChunks: this.streamedChunks,
+      tokenUsage: this.session?.tokenUsage ?? 0,
+    };
   }
 
 

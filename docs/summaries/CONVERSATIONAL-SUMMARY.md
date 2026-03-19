@@ -111,7 +111,7 @@ The system prompt rules were refined over multiple iterations:
 | Variable | Purpose |
 |----------|---------|
 | `TAVILY_API_KEY` | Tavily API key for live web search (optional) |
-| `IDLE_TIMEOUT_MS` | Session idle timeout in ms (default: 8000) |
+| `IDLE_TIMEOUT_MS` | Session idle timeout in ms (default: 3000) |
 
 ---
 

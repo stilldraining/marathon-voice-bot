@@ -2,7 +2,7 @@ import { Client, GatewayIntentBits, ChatInputCommandInteraction, GuildMember } f
 
 import { registerCommands } from './commands';
 import { VoiceManager } from './voice';
-import { log } from '../utils/logger';
+import { log, logWarn, getLatencyStats, getUptime } from '../utils/logger';
 import type { Config } from '../utils/config';
 
 const voiceManagers = new Map<string, VoiceManager>();
@@ -39,11 +39,14 @@ export async function createBot(config: Config, keywordPath: string): Promise<Cl
         case 'leave':
           await handleLeave(interaction);
           break;
+        case 'status':
+          await handleStatus(interaction);
+          break;
         default:
           await interaction.reply({ content: 'Unknown command.', ephemeral: true });
       }
     } catch (err) {
-      log('bot', `Command error: ${err}`);
+      log('bot', `Command error: ${err}`, 'error');
       const msg = err instanceof Error ? err.message : 'Something went wrong.';
       if (interaction.replied || interaction.deferred) {
         await interaction.followUp({ content: msg, ephemeral: true }).catch(() => {});
@@ -58,16 +61,17 @@ export async function createBot(config: Config, keywordPath: string): Promise<Cl
     const vm = voiceManagers.get(guildId);
     if (!vm) return;
 
-    // User left the voice channel — clean up their pipeline
-    if (oldState.channelId && !newState.channelId && oldState.member) {
-      vm.removeUser(oldState.member.id);
-    }
-
     // Bot was disconnected — clean up everything
     if (oldState.member?.id === client.user?.id && oldState.channelId && !newState.channelId) {
       log('bot', 'Bot was disconnected from voice channel');
       vm.leave();
       voiceManagers.delete(guildId);
+      return;
+    }
+
+    // User left the voice channel — clean up their pipeline
+    if (oldState.channelId && !newState.channelId && oldState.member) {
+      vm.removeUser(oldState.member.id);
     }
   });
 
@@ -100,7 +104,7 @@ async function handleJoin(
   await vm.join(channel);
   voiceManagers.set(guildId, vm);
 
-  await interaction.editReply(`Joined **${channel.name}**. Say "Hey Marathon" to ask a question.`);
+  await interaction.editReply(`Joined **${channel.name}**. Say "Hey Relay" to ask a question.`);
 }
 
 async function handleLeave(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -115,4 +119,38 @@ async function handleLeave(interaction: ChatInputCommandInteraction): Promise<vo
   vm.leave();
   voiceManagers.delete(guildId);
   await interaction.reply({ content: 'Left the voice channel.', ephemeral: true });
+}
+
+async function handleStatus(interaction: ChatInputCommandInteraction): Promise<void> {
+  const guildId = interaction.guildId!;
+  const vm = voiceManagers.get(guildId);
+  const uptime = getUptime();
+  const latency = getLatencyStats();
+
+  const lines: string[] = [];
+  lines.push(`**Relay Status**`);
+  lines.push(`Uptime: ${uptime.formatted}`);
+
+  if (vm && vm.isConnected) {
+    const stats = vm.getStats();
+    lines.push(`State: \`${stats.state}\``);
+    lines.push(`Queue: ${stats.queueDepth}`);
+    if (stats.activeUserId) {
+      lines.push(`Active user: <@${stats.activeUserId}>`);
+    }
+    if (stats.sessionConnected) {
+      lines.push(`Session: connected (${stats.tokenUsage} tokens used)`);
+    }
+  } else {
+    lines.push(`State: \`not in channel\``);
+  }
+
+  if (latency.count > 0) {
+    lines.push('');
+    lines.push(`**Latency** (${latency.count} samples)`);
+    lines.push(`Avg: ${latency.avg}ms · P50: ${latency.p50}ms · P95: ${latency.p95}ms`);
+    lines.push(`Min: ${latency.min}ms · Max: ${latency.max}ms`);
+  }
+
+  await interaction.reply({ content: lines.join('\n'), ephemeral: true });
 }
