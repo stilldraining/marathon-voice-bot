@@ -2,7 +2,9 @@ import { Client, GatewayIntentBits, ChatInputCommandInteraction, GuildMember } f
 
 import { registerCommands } from './commands';
 import { VoiceManager } from './voice';
-import { log, logWarn, getLatencyStats, getUptime } from '../utils/logger';
+import { log, getLatencyStats, getUptime } from '../utils/logger';
+import { getUsageSummary } from '../utils/usage';
+import { scrapeAndEmbed } from '../knowledge/scraper';
 import type { Config } from '../utils/config';
 
 const voiceManagers = new Map<string, VoiceManager>();
@@ -41,6 +43,9 @@ export async function createBot(config: Config, keywordPath: string): Promise<Cl
           break;
         case 'status':
           await handleStatus(interaction);
+          break;
+        case 'scrape':
+          await handleScrape(interaction, config);
           break;
         default:
           await interaction.reply({ content: 'Unknown command.', ephemeral: true });
@@ -152,5 +157,48 @@ async function handleStatus(interaction: ChatInputCommandInteraction): Promise<v
     lines.push(`Min: ${latency.min}ms · Max: ${latency.max}ms`);
   }
 
+  const usage = getUsageSummary();
+  if (usage.totalQueries > 0) {
+    lines.push('');
+    lines.push(`**Usage** (${usage.totalQueries} queries, ${usage.uniqueUsers} users)`);
+    lines.push(`Tokens: ${usage.totalTokens} total (avg ${usage.avgTokensPerQuery}/query)`);
+    if (Object.keys(usage.toolCallBreakdown).length > 0) {
+      const tools = Object.entries(usage.toolCallBreakdown)
+        .map(([name, count]) => `${name}: ${count}`)
+        .join(', ');
+      lines.push(`Tools: ${tools}`);
+    }
+    if (usage.rateLimitedCount > 0) {
+      lines.push(`Rate limited: ${usage.rateLimitedCount} queries`);
+    }
+  }
+
   await interaction.reply({ content: lines.join('\n'), ephemeral: true });
+}
+
+async function handleScrape(
+  interaction: ChatInputCommandInteraction,
+  config: Config,
+): Promise<void> {
+  if (!config.supabase.url || !config.supabase.secretKey) {
+    await interaction.reply({ content: 'Knowledge base not configured (missing Supabase credentials).', ephemeral: true });
+    return;
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+  log('bot', `Knowledge refresh triggered by ${interaction.user.tag}`);
+
+  try {
+    await scrapeAndEmbed({
+      openaiApiKey: config.openai.apiKey,
+      supabaseUrl: config.supabase.url,
+      supabaseKey: config.supabase.secretKey,
+      incremental: true,
+    });
+    await interaction.editReply('Knowledge base refreshed (incremental scrape complete).');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    log('bot', `Scrape failed: ${msg}`, 'error');
+    await interaction.editReply(`Scrape failed: ${msg}`);
+  }
 }

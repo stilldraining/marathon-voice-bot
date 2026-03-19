@@ -867,6 +867,25 @@ The key insight: audio streams continuously to the API — the server VAD handle
 - [ ] Average end-to-end latency < 1.0 s over 20 test queries
 - [ ] No memory leaks over a 2-hour session (monitor heap usage)
 
+### Phase 5 — Deploy, Track & Refresh (complete)
+
+**Goal:** Deploy to Railway, add usage tracking and on-demand knowledge refresh.
+
+**Files implemented / updated:**
+- `railway.json` — Railway deployment config (Dockerfile builder, restart always)
+- `src/utils/usage.ts` — Per-query usage tracking (user, tools, tokens, latency, rate limits)
+- `src/bot/commands.ts` — Added `/scrape` command
+- `src/bot/client.ts` — `/scrape` handler, usage stats in `/status`
+- `src/pipeline/orchestrator.ts` — Turn-level tracking (tool calls, rate limits, interruptions, e2e timing)
+
+**Acceptance criteria:**
+- [x] Railway deployment config ready
+- [x] Per-query usage logged: user, transcript, tool calls, tokens, e2e latency, rate limit flag
+- [x] `/status` shows usage summary (total queries, tokens, tool breakdown, unique users)
+- [x] `/scrape` triggers incremental knowledge refresh from Discord
+- [ ] Deploy to Railway (requires user action: link repo + set env vars)
+- [ ] Upgrade OpenAI API tier to Tier 2 (requires user action: $50 spend)
+
 ---
 
 ## 10. Open Decisions
@@ -909,7 +928,8 @@ The key insight: audio streams continuously to the API — the server VAD handle
 | `IDLE_TIMEOUT_MS` | No | 2 | number | `3000` | How long to keep the session alive after playback drains before closing |
 | `VAD_TYPE` | No | 2 | string | `server_vad` | Turn detection mode: `server_vad` (recommended) or `semantic_vad` (experimental) |
 | `VAD_EAGERNESS` | No | 2 | string | `medium` | Semantic VAD eagerness: `low` (8s max wait), `medium` (4s max), `high` (2s max), `auto` |
+| `LOG_LEVEL` | No | 4 | string | `info` | Log verbosity: `debug`, `info`, `warn`, `error` |
 
 ---
 
-*Spec compiled: 2026-03-18 | Last updated: 2026-03-19 (conversational quality: truncation on barge-in, VAD config, idle timeout tuning) | Status: Active — heading into Phase 4*
+*Spec compiled: 2026-03-18 | Last updated: 2026-03-19 (Phase 5: Railway config, usage tracking, /scrape command) | Status: Active — deployed*

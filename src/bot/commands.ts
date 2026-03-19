@@ -11,6 +11,9 @@ const commands = [
   new SlashCommandBuilder()
     .setName('status')
     .setDescription('Show bot status, queue depth, uptime, and latency'),
+  new SlashCommandBuilder()
+    .setName('scrape')
+    .setDescription('Refresh the knowledge base from wiki sources (incremental)'),
 ];
 
 export async function registerCommands(clientId: string, token: string): Promise<void> {

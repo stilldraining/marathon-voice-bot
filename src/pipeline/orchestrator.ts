@@ -6,6 +6,7 @@ import { RealtimeSession, RealtimeConfig, RealtimeTool, FunctionCallEvent, conve
 import { retrieveContext, formatResultsForModel } from '../knowledge/retriever';
 import { searchLiveInfo } from '../knowledge/live-search';
 import { log, timer } from '../utils/logger';
+import { recordQuery } from '../utils/usage';
 import type { Config } from '../utils/config';
 
 const SUMMARY_TOKEN_THRESHOLD = 15_000;
@@ -132,6 +133,12 @@ export class Orchestrator {
   private transcripts: { role: string; text: string; itemId: string }[] = [];
   /** Bytes of 24kHz mono PCM16 audio written to the playback stream. */
   private responseAudioBytesPlayed = 0;
+  private turnToolCalls: string[] = [];
+  private turnRateLimited = false;
+  private turnInterrupted = false;
+  private turnE2eStart = 0;
+  private lastUserTranscript = '';
+  private lastBotTranscript = '';
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -321,6 +328,7 @@ export class Orchestrator {
       log('orchestrator', 'AI speaking');
       this.transition('speaking');
       this.startResponsePlayback();
+      this.lastBotTranscript = '';
     });
 
     session.on('audio', (audioChunk: Buffer) => {
@@ -333,23 +341,36 @@ export class Orchestrator {
 
     session.on('interrupted', () => {
       log('orchestrator', 'VAD detected interruption');
+      this.turnInterrupted = true;
+      this.emitUsageRecord();
       this.truncateAtCurrentPosition();
       this.stopPlayback();
       this.transition('active');
       this.resetIdleTimer();
+      this.turnE2eStart = performance.now();
+      this.turnToolCalls = [];
+      this.turnRateLimited = false;
+      this.turnInterrupted = false;
       this.e2eTimer = timer('e2e');
     });
 
     session.on('transcript', (text: string) => {
       this.transcripts.push({ role: 'user', text, itemId: '' });
+      this.lastUserTranscript = text;
+      this.turnE2eStart = performance.now();
+      this.turnToolCalls = [];
+      this.turnRateLimited = false;
+      this.turnInterrupted = false;
     });
 
     session.on('response_transcript', (text: string) => {
       this.transcripts.push({ role: 'assistant', text, itemId: '' });
+      this.lastBotTranscript = text;
     });
 
     session.on('done', () => {
       log('orchestrator', 'Response complete');
+      this.emitUsageRecord();
       this.playbackDraining = true;
       this.transition('active');
       this.finishResponsePlayback();
@@ -358,6 +379,7 @@ export class Orchestrator {
 
     session.on('rate_limited', (waitSec: number) => {
       log('orchestrator', `Rate limited — holding session open for ${waitSec}s retry`);
+      this.turnRateLimited = true;
       this.clearIdleTimer();
     });
 
@@ -388,6 +410,8 @@ export class Orchestrator {
       this.session.sendToolResult(call.callId, 'Error: invalid arguments');
       return;
     }
+
+    this.turnToolCalls.push(call.name);
 
     switch (call.name) {
       case 'search_game_knowledge': {
@@ -447,6 +471,31 @@ export class Orchestrator {
         log('orchestrator', `Unknown function: ${call.name}`);
         this.session.sendToolResult(call.callId, `Unknown function: ${call.name}`);
     }
+  }
+
+  // -- Usage tracking --
+
+  private emitUsageRecord(): void {
+    if (!this.lastUserTranscript && !this.lastBotTranscript) return;
+
+    const e2eMs = this.turnE2eStart > 0
+      ? Math.round(performance.now() - this.turnE2eStart)
+      : 0;
+
+    recordQuery({
+      userId: this.activeUserId || 'unknown',
+      userTranscript: this.lastUserTranscript,
+      botTranscript: this.lastBotTranscript,
+      toolCalls: [...this.turnToolCalls],
+      tokensUsed: this.session?.tokenUsage ?? 0,
+      e2eMs,
+      rateLimited: this.turnRateLimited,
+      interrupted: this.turnInterrupted,
+      timestamp: Date.now(),
+    });
+
+    this.lastUserTranscript = '';
+    this.lastBotTranscript = '';
   }
 
   // -- Context compression --
