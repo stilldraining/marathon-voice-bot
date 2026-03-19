@@ -3,7 +3,7 @@ import * as cheerio from 'cheerio';
 import { log } from '../utils/logger';
 import {
   Chunk, inferType, makeChunks,
-  embedChunks, upsertChunks, MIN_CONTENT_LENGTH,
+  embedChunks, upsertChunks, convertChunksToQA, MIN_CONTENT_LENGTH,
   ScraperEnv, createSupabaseClient,
 } from './shared';
 
@@ -222,8 +222,11 @@ export async function scrapeGuide(env: ScraperEnv): Promise<void> {
     return;
   }
 
+  log('guide-scraper', 'Converting chunks to Q&A format...');
+  const qaChunks = await convertChunksToQA(allChunks, env.openaiApiKey);
+
   log('guide-scraper', 'Embedding chunks...');
-  const embedded = await embedChunks(allChunks, env.openaiApiKey);
+  const embedded = await embedChunks(qaChunks, env.openaiApiKey);
 
   log('guide-scraper', 'Upserting to Supabase...');
   const upserted = await upsertChunks(supabase, embedded);

@@ -3,7 +3,7 @@ import { log, timer } from '../utils/logger';
 
 const EMBEDDING_MODEL = 'text-embedding-3-small';
 const EMBEDDING_DIMENSIONS = 1536;
-const MATCH_COUNT = 5;
+const MATCH_COUNT = 3;
 
 export interface RetrievalResult {
   content: string;

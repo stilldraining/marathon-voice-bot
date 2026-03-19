@@ -113,6 +113,105 @@ export function makeChunks(
   return chunks;
 }
 
+const QA_BATCH_SIZE = 10;
+const QA_RATE_LIMIT_MS = 500;
+const QA_SYSTEM_PROMPT = `You are a data processing tool. Convert the given game knowledge text into concise Q&A pairs.
+
+Rules:
+- Generate 1-5 Q&A pairs per input, depending on how many distinct facts are present.
+- Questions should be what a player would actually ask in voice chat (natural, short).
+- Answers must be SHORT: one sentence for facts, a comma-separated list for enumerations.
+- Use exact names, numbers, and locations from the source text. Do not add information not in the text.
+- Skip flavour text, community opinions, and subjective content — only extract actionable game facts.
+- If the text is a table of stats, produce one Q&A per meaningful row or grouping.
+- Output format — one pair per line, no blank lines between pairs:
+Q: [question]
+A: [answer]`;
+
+export async function convertChunksToQA(
+  chunks: Chunk[],
+  apiKey: string,
+): Promise<Chunk[]> {
+  const results: Chunk[] = [];
+  let converted = 0;
+  let skipped = 0;
+
+  for (let i = 0; i < chunks.length; i += QA_BATCH_SIZE) {
+    const batch = chunks.slice(i, i + QA_BATCH_SIZE);
+
+    const batchResults = await Promise.allSettled(
+      batch.map(async (chunk) => {
+        if (chunk.content.length < MIN_CONTENT_LENGTH) {
+          return chunk;
+        }
+
+        try {
+          const res = await fetch('https://api.openai.com/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model: 'gpt-4o-mini',
+              messages: [
+                { role: 'system', content: QA_SYSTEM_PROMPT },
+                { role: 'user', content: chunk.content },
+              ],
+              temperature: 0.1,
+              max_tokens: 500,
+            }),
+          });
+
+          if (!res.ok) {
+            const err = await res.text();
+            log('qa-convert', `API error for "${chunk.metadata.title}": ${res.status} ${err}`);
+            return chunk;
+          }
+
+          const data = await res.json();
+          const qaText = data.choices?.[0]?.message?.content?.trim();
+
+          if (!qaText || qaText.length < 20) {
+            return chunk;
+          }
+
+          return {
+            content: `${chunk.metadata.title}\n\n${qaText}`,
+            metadata: {
+              ...chunk.metadata,
+              content_hash: contentHash(`${chunk.metadata.title}\n\n${qaText}`),
+            },
+          } as Chunk;
+        } catch (err: any) {
+          log('qa-convert', `Error converting "${chunk.metadata.title}": ${err.message}`);
+          return chunk;
+        }
+      }),
+    );
+
+    for (const result of batchResults) {
+      if (result.status === 'fulfilled') {
+        results.push(result.value);
+        converted++;
+      } else {
+        skipped++;
+      }
+    }
+
+    if ((i + QA_BATCH_SIZE) % 50 === 0 || i + QA_BATCH_SIZE >= chunks.length) {
+      log('qa-convert', `Converted ${Math.min(i + QA_BATCH_SIZE, chunks.length)}/${chunks.length} chunks`);
+    }
+
+    if (i + QA_BATCH_SIZE < chunks.length) {
+      await new Promise(r => setTimeout(r, QA_RATE_LIMIT_MS));
+    }
+  }
+
+  log('qa-convert', `Done: ${converted} converted, ${skipped} skipped`);
+  return results;
+}
+
 export async function embedChunks(chunks: Chunk[], apiKey: string): Promise<{ chunk: Chunk; embedding: number[] }[]> {
   const results: { chunk: Chunk; embedding: number[] }[] = [];
 

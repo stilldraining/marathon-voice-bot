@@ -263,6 +263,7 @@ export class RealtimeSession extends EventEmitter {
       voice: this.config.voice || 'ash',
       input_audio_format: 'pcm16',
       output_audio_format: 'pcm16',
+      max_response_output_tokens: 200,
       input_audio_transcription: {
         model: 'gpt-4o-mini-transcribe',
       },

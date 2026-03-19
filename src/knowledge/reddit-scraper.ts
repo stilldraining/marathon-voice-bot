@@ -1,7 +1,7 @@
 import { log } from '../utils/logger';
 import {
   Chunk, inferType, contentHash, makeChunks,
-  embedChunks, upsertChunks, MIN_CONTENT_LENGTH,
+  embedChunks, upsertChunks, convertChunksToQA, MIN_CONTENT_LENGTH,
   ScraperEnv, createSupabaseClient,
 } from './shared';
 
@@ -217,8 +217,11 @@ export async function scrapeReddit(
     return;
   }
 
+  log('reddit-scraper', 'Converting chunks to Q&A format...');
+  const qaChunks = await convertChunksToQA(allChunks, env.openaiApiKey);
+
   log('reddit-scraper', 'Embedding chunks...');
-  const embedded = await embedChunks(allChunks, env.openaiApiKey);
+  const embedded = await embedChunks(qaChunks, env.openaiApiKey);
 
   log('reddit-scraper', 'Upserting to Supabase...');
   const upserted = await upsertChunks(supabase, embedded);

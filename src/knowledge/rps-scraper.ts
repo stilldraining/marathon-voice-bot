@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio';
 import { log } from '../utils/logger';
 import {
   Chunk, inferType, inferStability, contentHash,
-  makeChunks, embedChunks, upsertChunks,
+  makeChunks, embedChunks, upsertChunks, convertChunksToQA,
   MIN_CONTENT_LENGTH, ScraperEnv, createSupabaseClient,
 } from './shared';
 
@@ -154,8 +154,11 @@ export async function scrapeRPS(env: ScraperEnv, articles?: { url: string; title
     return;
   }
 
+  log('rps-scraper', 'Converting chunks to Q&A format...');
+  const qaChunks = await convertChunksToQA(allChunks, env.openaiApiKey);
+
   log('rps-scraper', 'Embedding chunks...');
-  const embedded = await embedChunks(allChunks, env.openaiApiKey);
+  const embedded = await embedChunks(qaChunks, env.openaiApiKey);
 
   log('rps-scraper', 'Upserting to Supabase...');
   const upserted = await upsertChunks(supabase, embedded);

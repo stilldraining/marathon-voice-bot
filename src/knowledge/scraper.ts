@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { createHash } from 'crypto';
 import { log } from '../utils/logger';
+import { convertChunksToQA } from './shared';
 
 const EMBEDDING_MODEL = 'text-embedding-3-small';
 const EMBEDDING_DIMENSIONS = 1536;
@@ -538,8 +539,11 @@ export async function scrapeAndEmbed(options: ScrapeOptions): Promise<void> {
       continue;
     }
 
+    log('scraper', 'Converting chunks to Q&A format...');
+    const qaChunks = await convertChunksToQA(allChunks as any, openaiApiKey) as unknown as Chunk[];
+
     log('scraper', 'Embedding chunks...');
-    const embedded = await embedChunks(allChunks, openaiApiKey);
+    const embedded = await embedChunks(qaChunks, openaiApiKey);
 
     log('scraper', 'Upserting to Supabase...');
     const upserted = await upsertChunks(supabase, embedded);
