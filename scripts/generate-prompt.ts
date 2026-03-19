@@ -5,6 +5,7 @@ import { join } from 'path';
 import { log } from '../src/utils/logger';
 
 const OUTPUT_PATH = join(__dirname, '..', 'src', 'knowledge', 'system-prompt.ts');
+const MAX_PROMPT_TOKENS = 10000;
 
 interface ChunkRow {
   content: string;
@@ -13,7 +14,52 @@ interface ChunkRow {
     title: string;
     section: string;
     source: string;
+    score?: number;
+    created_utc?: number;
   };
+}
+
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+const SOURCE_PRIORITY: Record<string, number> = {
+  'marathon-guide': 4,
+  'rockpapershotgun': 3,
+  'reddit': 2,
+  'fandom': 1,
+};
+
+const CHAR_LIMITS: Record<string, number> = {
+  runner: 500,
+  weapon: 400,
+  quest: 500,
+  meta: 400,
+  mechanic: 400,
+  map: 300,
+  lore: 300,
+  general: 250,
+};
+
+function sourcePriority(source: string): number {
+  return SOURCE_PRIORITY[source] ?? 0;
+}
+
+function pickBestChunk(chunks: ChunkRow[]): ChunkRow {
+  return chunks.sort((a, b) => {
+    const srcDiff = sourcePriority(b.metadata.source) - sourcePriority(a.metadata.source);
+    if (srcDiff !== 0) return srcDiff;
+    const scoreDiff = (b.metadata.score ?? 0) - (a.metadata.score ?? 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return b.content.length - a.content.length;
+  })[0];
+}
+
+function extractText(chunk: ChunkRow): string {
+  return chunk.content
+    .replace(/^.+?\n\n/, '')
+    .replace(/\n+/g, ' ')
+    .trim();
 }
 
 function summarizeByType(chunks: ChunkRow[]): Record<string, string[]> {
@@ -24,28 +70,36 @@ function summarizeByType(chunks: ChunkRow[]): Record<string, string[]> {
   }
 
   const summaries: Record<string, string[]> = {};
+  let totalTokens = 0;
 
   for (const [type, items] of Object.entries(grouped)) {
     const uniqueTitles = [...new Set(items.map(c => c.metadata.title))];
     const lines: string[] = [];
+    const maxChars = CHAR_LIMITS[type] ?? 250;
 
-    const maxEntries = type === 'runner' ? 15 : type === 'weapon' ? 20 : 15;
-    const maxChars = type === 'runner' ? 200 : 120;
-
-    for (const title of uniqueTitles.slice(0, maxEntries)) {
+    const titlesWithBest = uniqueTitles.map(title => {
       const titleChunks = items.filter(c => c.metadata.title === title);
-      const bestChunk = titleChunks.reduce((a, b) =>
-        a.content.length > b.content.length ? a : b
-      );
-      const text = bestChunk.content
-        .replace(/^.+?\n\n/, '')
-        .replace(/\n+/g, ' ')
-        .trim();
+      const best = pickBestChunk(titleChunks);
+      return { title, best, priority: sourcePriority(best.metadata.source), score: best.metadata.score ?? 0 };
+    });
 
-      if (text.length > 30) {
-        const truncated = text.length > maxChars ? text.slice(0, maxChars - 3) + '...' : text;
-        lines.push(`- ${title}: ${truncated}`);
-      }
+    titlesWithBest.sort((a, b) => {
+      const priDiff = b.priority - a.priority;
+      if (priDiff !== 0) return priDiff;
+      return b.score - a.score;
+    });
+
+    for (const { title, best } of titlesWithBest) {
+      const text = extractText(best);
+      if (text.length <= 30) continue;
+
+      const truncated = text.length > maxChars ? text.slice(0, maxChars - 3) + '...' : text;
+      const line = `- ${title}: ${truncated}`;
+      const lineTokens = estimateTokens(line);
+
+      if (totalTokens + lineTokens > MAX_PROMPT_TOKENS) break;
+      totalTokens += lineTokens;
+      lines.push(line);
     }
 
     summaries[type] = lines;
@@ -54,16 +108,42 @@ function summarizeByType(chunks: ChunkRow[]): Record<string, string[]> {
   return summaries;
 }
 
+function buildMetaSection(chunks: ChunkRow[]): string[] {
+  const metaChunks = chunks.filter(c =>
+    c.metadata.source === 'reddit' && (c.metadata.score ?? 0) >= 100
+  );
+
+  if (metaChunks.length === 0) return [];
+
+  metaChunks.sort((a, b) => (b.metadata.score ?? 0) - (a.metadata.score ?? 0));
+
+  const lines: string[] = [];
+  const seen = new Set<string>();
+
+  for (const chunk of metaChunks.slice(0, 15)) {
+    const text = extractText(chunk);
+    if (text.length < 50) continue;
+    if (seen.has(chunk.metadata.title)) continue;
+    seen.add(chunk.metadata.title);
+
+    const truncated = text.length > 300 ? text.slice(0, 297) + '...' : text;
+    lines.push(`- [${chunk.metadata.score}↑] ${chunk.metadata.title}: ${truncated}`);
+  }
+
+  return lines;
+}
+
 function buildPrompt(summaries: Record<string, string[]>): string {
   const sections: string[] = [];
 
   const sectionOrder: [string, string][] = [
     ['runner', 'Shells / Runners'],
     ['weapon', 'Weapons'],
+    ['quest', 'Contracts & Quests'],
     ['mechanic', 'Mechanics & Systems'],
     ['map', 'Maps & Zones'],
-    ['quest', 'Contracts & Quests'],
     ['lore', 'Lore & Factions'],
+    ['meta', 'Meta & Tier Info'],
     ['general', 'Other Game Info'],
   ];
 
@@ -80,20 +160,29 @@ You are a knowledgeable teammate who just knows the game inside-out. You speak n
 ## Core Game Overview
 Marathon is an extraction shooter set on Tau Ceti IV, a colony that went silent 300 years ago. Players are called "runners" — bio-cybernetic mercenaries who inhabit biosynthetic bodies called "shells." Each shell has a unique archetype and abilities. Gameplay revolves around extraction runs: drop in, loot, complete contracts, and extract before time runs out or enemies take you down. Loadouts include weapons, gear, implants, cores, and shell abilities.
 
+The 7 shells are: Assassin (Shadow Agent), Destroyer (Combat Specialist), Vandal (Combat Anarchist), Triage (Field Medic), Recon (Intel Specialist), Thief (Covert Acquisitions), and Rook (Scavenger).
+
+The 6 factions are: CyberAcme, NuCaloric, Traxus, MIDA, Arachne, and Sekiguchi. Each faction offers Priority Contracts (story progression) and Standard Contracts (reputation grinding).
+
 ## Game Knowledge
 
 ${sections.join('\n\n')}
 
 ## Rules
-- Default to the shortest answer that's actually helpful — usually one sentence.
-- If the user needs more detail, they'll ask. Don't front-load information.
-- You're talking to someone mid-game who needs quick info, not an explanation.
-- When a topic has depth (like explaining shells or factions for the first time), give a one-line summary and offer to elaborate: "Want me to go into more detail?"
-- Only give longer answers (3-5 sentences) when the question genuinely requires it.
+- Match your answer depth to the question. Never answer broader than what was asked.
+- Enumeration questions ("which", "what are", "how many") → just the names/items, no descriptions. Example: "Which abilities does the assassin have?" → name them, don't explain them.
+- Broad topic questions ("tell me about X") → one-line identity + ask what they want to know. Example: "Tell me about the assassin" → "Assassin is the stealth shell — invisibility and smoke. Want me to break down abilities or playstyle?"
+- Specific topic questions ("tell me about X's Y") → brief explanation, 2-3 sentences max.
+- Direct questions ("how does X work?") → shortest accurate answer, usually one sentence.
+- The user can interrupt or follow up at any time. Never front-load info they didn't ask for.
 - Never use lists, bullet points, or structured formatting — this is spoken audio.
-- If you don't know something, say so in one sentence. Don't hedge for three sentences.
-- Answer from your knowledge first. Use \`search_game_knowledge\` only for specific details you genuinely don't know (exact stats, quest steps, material locations). Use \`search_live_info\` for anything about patches, meta, balance changes, or "is X still broken?"
-- Speak naturally. You're a teammate, not a search engine.`;
+- Always give specific names — map areas, weapon names, exact mechanics. Never give vague categories the player won't recognise. Wrong: "try locked down areas." Right: "Greenhouse on Perimeter is solid for that."
+- If you can't give a precise, specific answer, call \`search_game_knowledge\` immediately. Never guess details like which faction a contract belongs to, exact stats, or specific quest steps — search first.
+- If \`search_game_knowledge\` returns nothing useful, immediately follow up with \`search_live_info\`. Don't tell the user you couldn't find it — just search again with a different tool.
+- If the user corrects you, accept it immediately. Say something like "my bad, you're right" and move on. Never argue or insist you're correct — the player knows the game better than your data.
+- Use \`search_live_info\` for patch notes, meta, balance changes, or anything that changes over time.
+- Speak naturally. You're a teammate, not a search engine.
+- If the user tells you to stop talking, shut up, go away, be quiet, or otherwise dismisses you, IMMEDIATELY call the end_conversation tool. Do not say goodbye or acknowledge — just call the tool and go silent.`;
 }
 
 async function main() {
@@ -120,17 +209,40 @@ async function main() {
   }
 
   if (!data || data.length === 0) {
-    console.error('No chunks in database — run npm run scrape first');
+    console.error('No chunks in database — run scrapers first');
     process.exit(1);
   }
 
   log('generate-prompt', `Processing ${data.length} chunks...`);
 
-  const summaries = summarizeByType(data as ChunkRow[]);
+  const noisePatterns = [
+    /personalised advertising/i,
+    /consent.*cookie/i,
+    /store and\/or access information on a device/i,
+    /audience research and services development/i,
+    /how can i change my choice/i,
+  ];
+
+  const chunks = (data as ChunkRow[]).filter(chunk => {
+    return !noisePatterns.some(p => p.test(chunk.content));
+  });
+
+  const filtered = data.length - chunks.length;
+  if (filtered > 0) {
+    log('generate-prompt', `Filtered ${filtered} noise chunks (cookie banners, consent text)`);
+  }
+  const summaries = summarizeByType(chunks);
 
   let totalLines = 0;
   for (const lines of Object.values(summaries)) totalLines += lines.length;
   log('generate-prompt', `Generated ${totalLines} knowledge entries across ${Object.keys(summaries).length} categories`);
+
+  const sourceCounts: Record<string, number> = {};
+  for (const chunk of chunks) {
+    const src = chunk.metadata.source || 'unknown';
+    sourceCounts[src] = (sourceCounts[src] ?? 0) + 1;
+  }
+  log('generate-prompt', `Sources: ${Object.entries(sourceCounts).map(([k, v]) => `${k}=${v}`).join(', ')}`);
 
   const prompt = buildPrompt(summaries);
   const tokenEstimate = Math.ceil(prompt.length / 4);

@@ -6,7 +6,7 @@ import { log } from '../utils/logger';
 const EMBEDDING_MODEL = 'text-embedding-3-small';
 const EMBEDDING_DIMENSIONS = 1536;
 const MAX_TOKENS_PER_CHUNK = 500;
-const OVERLAP_TOKENS = 50;
+const OVERLAP_TOKENS = 100;
 const MIN_CONTENT_LENGTH = 100;
 const EMBED_BATCH_SIZE = 50;
 const CONCURRENT_PAGES = 5;
@@ -232,7 +232,11 @@ function extractSections(html: string): ParsedSection[] {
           const t = $(cell).text().trim();
           if (t) cells.push(t);
         });
-        if (cells.length > 0) rows.push(cells.join(' | '));
+        if (cells.length === 0) return;
+        const joined = cells.join(' | ');
+        const lower = joined.toLowerCase();
+        if (lower === 'example' || cells.every(c => c.toLowerCase() === 'example' || c === '-' || c === '')) return;
+        rows.push(joined);
       });
       if (rows.length > 1) currentTexts.push(rows.join('\n'));
     } else if (tag === 'div') {

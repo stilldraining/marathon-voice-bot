@@ -217,11 +217,13 @@ export class VoiceManager {
     opusStream.pipe(opusDecoder);
 
     opusDecoder.on('data', (chunk: Buffer) => {
-      if (resampler16k.stdin && !resampler16k.stdin.destroyed) {
-        resampler16k.stdin.write(chunk);
+      const pipeline = this.userPipelines.get(userId);
+      if (!pipeline) return;
+      if (pipeline.resampler16k.stdin && !pipeline.resampler16k.stdin.destroyed) {
+        pipeline.resampler16k.stdin.write(chunk);
       }
-      if (resampler24k.stdin && !resampler24k.stdin.destroyed) {
-        resampler24k.stdin.write(chunk);
+      if (pipeline.resampler24k.stdin && !pipeline.resampler24k.stdin.destroyed) {
+        pipeline.resampler24k.stdin.write(chunk);
       }
     });
 
@@ -247,12 +249,14 @@ export class VoiceManager {
       key: 'resampler16k' | 'resampler24k',
     ) => {
       oldProc.on('exit', (code) => {
+        log('voice', `FFmpeg ${label} for user ${userId} exited (code=${code})`);
         if (code !== 0 && code !== null && this.userPipelines.has(userId)) {
-          log('voice', `FFmpeg ${label} for user ${userId} exited (${code}), respawning`);
+          log('voice', `Respawning FFmpeg ${label} for user ${userId}`);
           const pipeline = this.userPipelines.get(userId);
           if (pipeline) {
             const newProc = factory();
             newProc.stdout!.on('data', onData);
+            respawnResampler(label, newProc, factory, onData, key);
             pipeline[key] = newProc;
           }
         }

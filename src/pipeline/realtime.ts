@@ -45,6 +45,8 @@ export class RealtimeSession extends EventEmitter {
   private maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
   private firstAudioEmitted = false;
   private isSpeaking = false;
+  private conversationItems: string[] = [];
+  private latestTokenUsage = 0;
 
   constructor(config: RealtimeConfig) {
     super();
@@ -168,6 +170,41 @@ export class RealtimeSession extends EventEmitter {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
+  get tokenUsage(): number {
+    return this.latestTokenUsage;
+  }
+
+  get itemCount(): number {
+    return this.conversationItems.length;
+  }
+
+  deleteConversationItem(itemId: string): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({
+      type: 'conversation.item.delete',
+      item_id: itemId,
+    }));
+  }
+
+  insertSummary(summaryText: string): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({
+      type: 'conversation.item.create',
+      previous_item_id: 'root',
+      item: {
+        type: 'message',
+        role: 'system',
+        content: [{ type: 'input_text', text: summaryText }],
+      },
+    }));
+    log('realtime', 'Inserted conversation summary as system message');
+  }
+
+  getOldItemIds(keepLast: number): string[] {
+    if (this.conversationItems.length <= keepLast) return [];
+    return this.conversationItems.slice(0, this.conversationItems.length - keepLast);
+  }
+
   private configureSession(): void {
     if (!this.ws) return;
 
@@ -185,7 +222,9 @@ export class RealtimeSession extends EventEmitter {
         create_response: true,
         interrupt_response: true,
         silence_duration_ms: 400,
+        threshold: 0.5,
       },
+      truncation: 'auto',
     };
 
     if (this.config.tools && this.config.tools.length > 0) {
@@ -265,8 +304,49 @@ export class RealtimeSession extends EventEmitter {
         log('realtime', 'Audio stream complete');
         break;
 
+      case 'response.audio_transcript.done':
+        if (event.transcript) {
+          this.emit('response_transcript', event.transcript);
+        }
+        break;
+
       case 'response.done': {
         this.isSpeaking = false;
+        const status = event.response?.status;
+        const usage = event.response?.usage;
+        if (usage) {
+          this.latestTokenUsage = (usage.total_tokens ?? 0);
+          log('realtime', `Token usage: ${this.latestTokenUsage} total (input: ${usage.input_tokens ?? 0}, output: ${usage.output_tokens ?? 0})`);
+        }
+
+        if (status === 'cancelled') {
+          log('realtime', 'Response done (cancelled by interruption)');
+          break;
+        }
+
+        if (status === 'failed') {
+          const details = event.response?.status_details;
+          const errorCode = details?.error?.code;
+          const errorMsg = details?.error?.message || '';
+          log('realtime', `Response failed: ${JSON.stringify(details)}`);
+
+          if (errorCode === 'rate_limit_exceeded') {
+            const waitMatch = errorMsg.match(/try again in ([\d.]+)s/);
+            const waitSec = waitMatch ? Math.ceil(parseFloat(waitMatch[1])) + 1 : 5;
+            log('realtime', `Rate limited — retrying in ${waitSec}s`);
+            this.emit('rate_limited', waitSec);
+            setTimeout(() => {
+              if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify({ type: 'response.create' }));
+                log('realtime', 'Retrying response after rate limit');
+              }
+            }, waitSec * 1000);
+          } else {
+            this.emit('done');
+          }
+          break;
+        }
+
         const hasToolCalls = event.response?.output?.some(
           (item: any) => item.type === 'function_call'
         );
@@ -311,6 +391,15 @@ export class RealtimeSession extends EventEmitter {
         break;
 
       case 'conversation.item.created':
+        if (event.item?.id) {
+          this.conversationItems.push(event.item.id);
+        }
+        break;
+
+      case 'conversation.item.deleted':
+        this.conversationItems = this.conversationItems.filter(id => id !== event.item_id);
+        break;
+
       case 'response.output_item.added':
       case 'response.output_item.done':
       case 'response.content_part.added':

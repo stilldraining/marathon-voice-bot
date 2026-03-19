@@ -1,5 +1,6 @@
 import { AudioPlayer, AudioPlayerStatus, createAudioResource, StreamType } from '@discordjs/voice';
 import { PassThrough } from 'stream';
+import OpenAI from 'openai';
 import { ToneType } from './audio';
 import { RealtimeSession, RealtimeConfig, RealtimeTool, FunctionCallEvent, convert24kMonoTo48kStereo } from './realtime';
 import { retrieveContext, formatResultsForModel } from '../knowledge/retriever';
@@ -7,13 +8,16 @@ import { searchLiveInfo } from '../knowledge/live-search';
 import { log, timer } from '../utils/logger';
 import type { Config } from '../utils/config';
 
+const SUMMARY_TOKEN_THRESHOLD = 15_000;
+const KEEP_LAST_ITEMS = 4;
+
 /**
  * State machine:
  *   idle → connecting (wake word detected)
  *   connecting → active (WS connected, audio streaming)
  *   active → speaking (first response audio chunk)
  *   speaking → active (response done, or user barge-in)
- *   active → idle (idle timeout — no user audio for 8s)
+ *   active → idle (idle timeout — no user audio for 15s after playback drains)
  *   any → idle (error, user left, another user wake-word)
  *
  * The API handles turn detection and response creation via server_vad
@@ -122,6 +126,10 @@ export class Orchestrator {
   private bargeinTriggered = false;
   private silenceInterval: ReturnType<typeof setInterval> | null = null;
   private lastRealAudioTime = 0;
+  private lastForwardAudioTime = 0;
+  private playbackDraining = false;
+  private isSummarizing = false;
+  private transcripts: { role: string; text: string; itemId: string }[] = [];
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -200,7 +208,8 @@ export class Orchestrator {
       }
     }
 
-    // Reset idle timer on every audio chunk — user is active
+    this.lastForwardAudioTime = Date.now();
+
     if (this.state === 'active' || this.state === 'speaking') {
       this.resetIdleTimer();
     }
@@ -233,6 +242,8 @@ export class Orchestrator {
     this.audioBuffer = [];
     this.streamedChunks = 0;
     this.streamedBytes = 0;
+    this.transcripts = [];
+    this.isSummarizing = false;
     this.clearIdleTimer();
 
     log('orchestrator', `Starting session for user ${userId}`);
@@ -301,11 +312,25 @@ export class Orchestrator {
       this.e2eTimer = timer('e2e');
     });
 
+    session.on('transcript', (text: string) => {
+      this.transcripts.push({ role: 'user', text, itemId: '' });
+    });
+
+    session.on('response_transcript', (text: string) => {
+      this.transcripts.push({ role: 'assistant', text, itemId: '' });
+    });
+
     session.on('done', () => {
       log('orchestrator', 'Response complete');
-      this.finishResponsePlayback();
+      this.playbackDraining = true;
       this.transition('active');
-      this.resetIdleTimer();
+      this.finishResponsePlayback();
+      this.maybeCompressContext();
+    });
+
+    session.on('rate_limited', (waitSec: number) => {
+      log('orchestrator', `Rate limited — holding session open for ${waitSec}s retry`);
+      this.clearIdleTimer();
     });
 
     session.on('function_call', (call: FunctionCallEvent) => {
@@ -396,6 +421,72 @@ export class Orchestrator {
     }
   }
 
+  // -- Context compression --
+
+  private async maybeCompressContext(): Promise<void> {
+    if (!this.session || this.isSummarizing) return;
+
+    const tokens = this.session.tokenUsage;
+    const items = this.session.itemCount;
+
+    if (tokens < SUMMARY_TOKEN_THRESHOLD || items <= KEEP_LAST_ITEMS) return;
+
+    this.isSummarizing = true;
+    log('orchestrator', `Context compression: ${tokens} tokens, ${items} items — summarizing`);
+
+    try {
+      const oldItems = this.session.getOldItemIds(KEEP_LAST_ITEMS);
+      if (oldItems.length === 0) {
+        this.isSummarizing = false;
+        return;
+      }
+
+      const oldTranscripts = this.transcripts.slice(0, -KEEP_LAST_ITEMS);
+      if (oldTranscripts.length === 0) {
+        this.isSummarizing = false;
+        return;
+      }
+
+      const conversationText = oldTranscripts
+        .map(t => `${t.role}: ${t.text}`)
+        .join('\n');
+
+      const openai = new OpenAI({ apiKey: this.deps.config.openai.apiKey });
+      const completion = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        temperature: 0,
+        messages: [
+          {
+            role: 'system',
+            content: 'Summarize this voice conversation in 2-3 concise sentences. Preserve any specific game details, questions asked, and answers given. This summary will be used as context for continuing the conversation.',
+          },
+          { role: 'user', content: conversationText },
+        ],
+      });
+
+      const summary = completion.choices[0]?.message?.content?.trim();
+      if (!summary) {
+        this.isSummarizing = false;
+        return;
+      }
+
+      log('orchestrator', `Summary: "${summary.slice(0, 100)}..."`);
+
+      for (const itemId of oldItems) {
+        this.session.deleteConversationItem(itemId);
+      }
+
+      this.session.insertSummary(`Previous conversation summary: ${summary}`);
+
+      this.transcripts = this.transcripts.slice(-KEEP_LAST_ITEMS);
+      log('orchestrator', `Pruned ${oldItems.length} items, kept last ${KEEP_LAST_ITEMS}`);
+    } catch (err) {
+      log('orchestrator', `Context compression failed: ${err}`);
+    } finally {
+      this.isSummarizing = false;
+    }
+  }
+
   // -- Playback --
 
   private startResponsePlayback(): void {
@@ -426,11 +517,28 @@ export class Orchestrator {
       this.responseStream = null;
     }
 
-    if (this.deps.player.state.status === AudioPlayerStatus.Playing) {
+    const onPlaybackDrained = () => {
+      this.playbackDraining = false;
+      log('orchestrator', 'Playback fully drained — starting idle timer');
+      this.resetIdleTimer();
+    };
+
+    const playerBusy = this.deps.player.state.status === AudioPlayerStatus.Playing
+                    || this.deps.player.state.status === AudioPlayerStatus.Buffering;
+
+    if (playerBusy) {
       const onIdle = () => {
         this.deps.player.off(AudioPlayerStatus.Idle, onIdle);
+        onPlaybackDrained();
       };
       this.deps.player.once(AudioPlayerStatus.Idle, onIdle);
+
+      setTimeout(() => {
+        this.deps.player.off(AudioPlayerStatus.Idle, onIdle);
+        if (this.playbackDraining) onPlaybackDrained();
+      }, 10_000);
+    } else {
+      onPlaybackDrained();
     }
   }
 
@@ -466,10 +574,14 @@ export class Orchestrator {
   private resetIdleTimer(): void {
     this.clearIdleTimer();
     const ms = this.deps.config.idle.timeoutMs;
+    const timerStartedAt = Date.now();
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.state === 'active') {
-        log('orchestrator', `${ms}ms idle — closing session`);
+        const sinceLastAudio = this.lastForwardAudioTime
+          ? Date.now() - this.lastForwardAudioTime
+          : -1;
+        log('orchestrator', `${ms}ms idle — closing session (last audio ${sinceLastAudio}ms ago)`);
         this.closeSession();
         this.processQueue();
       }

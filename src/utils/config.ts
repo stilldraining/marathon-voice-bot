@@ -56,7 +56,7 @@ export function getConfig(): Config {
       apiKey: process.env.TAVILY_API_KEY ?? '',
     },
     idle: {
-      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '8000', 10),
+      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '15000', 10),
     },
   };
 }
