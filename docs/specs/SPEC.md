@@ -1,7 +1,7 @@
 # Marathon Voice Bot — Technical Specification
 
 **Created:** 2026-03-18
-**Updated:** 2026-03-19 — Phase 3 complete, conversational rearchitecture complete (persistent streaming, server_vad, barge-in, knowledge v2)
+**Updated:** 2026-03-19 — Phase 3 complete, conversational quality improvements (truncation on barge-in, VAD config, idle timeout tuning)
 **Status:** Active — heading into Phase 4
 **Brief:** `BRIEF.md` | **Research:** `RESEARCH.md` | **Setup:** `GET-STARTED.md`
 
@@ -9,7 +9,7 @@
 
 ## 1. System Overview
 
-A Node.js + TypeScript Discord bot that joins a voice channel, listens for the wake word "Hey Relay," and uses the OpenAI Realtime API for persistent, conversational speech-to-speech interaction about the game Marathon (Bungie, 2026). The architecture uses a per-user dual-resampler audio pipeline feeding both a local wake word detector and a continuous audio stream to the Realtime API. Audio flows to the API at all times during an active session — the API's `server_vad` handles turn detection, response generation, and interruption automatically.
+A Node.js + TypeScript Discord bot that joins a voice channel, listens for the wake word "Hey Relay," and uses the OpenAI Realtime API for persistent, conversational speech-to-speech interaction about the game Marathon (Bungie, 2026). The architecture uses a per-user dual-resampler audio pipeline feeding both a local wake word detector and a continuous audio stream to the Realtime API. Audio flows to the API at all times during an active session — the API's `server_vad` (configurable via `VAD_TYPE` env var) handles turn detection, response generation, and interruption automatically.
 
 ```
 Discord Voice Channel
@@ -60,7 +60,7 @@ prism-media OpusDecoder (ResilientOpusDecoder wrapper)
                     @discordjs/voice AudioPlayer → Discord
 ```
 
-**Silence padding:** Discord only sends Opus packets during voice activity. When the user stops speaking, no audio reaches the API. The server VAD needs continuous audio (including silence) to detect `speech_stopped`. An interval sends zero-filled 10ms silence frames every 20ms when no real audio has arrived for 80ms, giving the VAD the clean silence boundary it needs.
+**Silence padding:** Discord only sends Opus packets during voice activity. When the user stops speaking, no audio reaches the API. Both `server_vad` and `semantic_vad` need continuous audio to detect turn boundaries. An interval sends zero-filled 10ms silence frames every 20ms when no real audio has arrived for 80ms, giving the VAD the clean silence boundary it needs. Silence padding is always active regardless of VAD type.
 
 ### Architectural Decision: Why Realtime API
 
@@ -78,15 +78,17 @@ The OpenAI Realtime API replaces all three services with a single WebSocket conn
 
 ### Architectural Decision: Why Persistent Streaming + server_vad
 
-The architecture went through three iterations:
+The architecture went through several iterations:
 
 1. **Batch audio (Phase 2 initial):** Discord silence detection → buffer → batch send → `turn_detection: null`. Worked reliably for single-turn Q&A but didn't support follow-ups, barge-in, or natural conversation flow.
 
-2. **Streaming + semantic_vad (first rearchitecture attempt):** Failed because `semantic_vad` with `interrupt_response: true` was buggy — interruptions didn't reliably cancel responses.
+2. **Streaming + semantic_vad (first attempt):** Failed because `semantic_vad` with `interrupt_response: true` was buggy at the time — interruptions didn't reliably cancel responses.
 
-3. **Persistent streaming + server_vad (current):** Audio streams continuously to the API. `server_vad` with `create_response: true` and `interrupt_response: true` handles turn detection, response generation, and interruption automatically. The WebSocket opens on wake word and stays alive for follow-ups, closing after an idle timeout. This enables natural multi-turn conversation.
+3. **Persistent streaming + server_vad (current):** Audio streams continuously to the API. `server_vad` with `create_response: true` and `interrupt_response: true` handles turn detection, response generation, and interruption automatically. Combined with `conversation.item.truncate` for accurate interruption history. Works reliably with Discord's audio pipeline.
 
-The key challenge was that Discord only sends Opus packets during voice activity. Without silence padding, the server VAD never receives the silence it needs to fire `speech_stopped`, causing sessions to hang. The fix: send zero-filled PCM frames to the API when no real audio has arrived for 80ms.
+4. **Persistent streaming + semantic_vad (attempted, reverted):** `semantic_vad` with `eagerness` was tested but exhibited ~10 second latency for turn detection through Discord's audio pipeline (Opus encoding/decoding + WebSocket transport add enough jitter that the semantic classifier can't cleanly detect turn boundaries). Reverted to `server_vad` as default; `semantic_vad` remains available via `VAD_TYPE` env var for future testing.
+
+The key challenge with Discord audio is that it only sends Opus packets during voice activity. Without silence padding, the VAD never receives the silence it needs to fire `speech_stopped`. The fix: send zero-filled PCM frames to the API when no real audio has arrived for 80ms. This applies to both `server_vad` and `semantic_vad`.
 
 ---
 
@@ -104,7 +106,7 @@ The pipeline is a per-guild state machine with four states. Only one user can ha
           │                       ▼
           │  idle timeout   ┌──────────┐  first response audio  ┌──────────┐
           │◄────────────────│  Active  │◄──────────────────────│ Speaking │
-          │  (8s no audio)  └──────────┘   response done /      └──────────┘
+          │  (3s no audio)  └──────────┘   response done /      └──────────┘
           │                       ▲        user barge-in             │
           │                       │                                  │
           │                       └──────────────────────────────────┘
@@ -118,7 +120,7 @@ The pipeline is a per-guild state machine with four states. Only one user can ha
 |-------|---------------|-------------|--------------|----------|
 | **Idle** | Idle timeout / error / end_conversation / queue empty | Porcupine processing all subscribed user streams | Wake word detected | Indefinite |
 | **Connecting** | Porcupine detection event | Playing confirmation tone; opening Realtime API WebSocket; buffering 24 kHz audio | WebSocket connected | 0.5–2 s |
-| **Active** | WS connected / response complete / barge-in | Audio streaming continuously to API; silence padding active; server_vad listening for speech boundaries; idle timer running (8s) | First response audio chunk / idle timeout | 0.1–8 s |
+| **Active** | WS connected / response complete / barge-in | Audio streaming continuously to API; server_vad listening for speech boundaries; idle timer running (3s) | First response audio chunk / idle timeout | 0.1–3 s |
 | **Speaking** | First `response.audio.delta` received | Response audio streaming to Discord AudioPlayer via PassThrough; local barge-in detection (energy threshold) | `response.done` / user barge-in / server VAD interruption | 1–60 s |
 
 ### Transition Rules
@@ -128,7 +130,7 @@ The pipeline is a per-guild state machine with four states. Only one user can ha
 - **Active → Speaking:** First `response.audio.delta` arrives. Create a `PassThrough` stream and start playback. Clear the idle timer.
 - **Speaking → Active (response complete):** `response.done` received. End the response stream gracefully. Reset idle timer.
 - **Speaking → Active (barge-in):** User speaks over the bot (detected locally by RMS energy threshold ≥ 600 on a single audio chunk). Stop playback immediately. The server VAD will also detect the interruption and auto-cancel the response. Reset idle timer.
-- **Active → Idle (idle timeout):** No user audio for 8 seconds (configurable via `IDLE_TIMEOUT_MS`). Close the WebSocket and process the queue.
+- **Active → Idle (idle timeout):** No user audio for 3 seconds (configurable via `IDLE_TIMEOUT_MS`). Close the WebSocket and process the queue.
 - **Any → Idle (error/abort):** WebSocket error, user left the channel, or model called `end_conversation` tool. Stop playback, close session, return to idle.
 
 ### Constraints
@@ -136,7 +138,7 @@ The pipeline is a per-guild state machine with four states. Only one user can ha
 - The active user's Porcupine detector is **paused** for the duration of the session to prevent re-triggering on the bot's own voice or the wake word within the question.
 - During an active session, only the triggering user's 24 kHz audio streams to the API. Other users' streams continue through Porcupine (detections queued).
 - The Realtime API WebSocket is **persistent per session** — it stays open across multiple turns (question → answer → follow-up → answer) and closes on idle timeout or dismissal.
-- **Silence padding** runs continuously during `active` and `speaking` states. Every 20ms, if no real audio has arrived for 80ms, a 10ms silence frame is sent to the API.
+- **Silence padding** runs continuously during `active` and `speaking` states. Every 20ms, if no real audio has arrived for 80ms, a 10ms silence frame is sent to the API. Always active regardless of VAD type.
 - If the bot is disconnected from the voice channel during any active state, abort immediately, close the WebSocket, and clean up all resources.
 
 ---
@@ -294,19 +296,19 @@ class RealtimeSession extends EventEmitter {
 - `function_call` → `FunctionCallEvent` — model wants to call a tool
 - `error` → `Error`
 
-**Session configuration:**
+**Session configuration (flat format):**
 ```typescript
 {
   type: 'session.update',
   session: {
-    instructions: getSystemPrompt(),  // auto-generated fat prompt or fallback
+    instructions: getSystemPrompt(),
     modalities: ['audio', 'text'],
     voice: 'ash',
     input_audio_format: 'pcm16',
     output_audio_format: 'pcm16',
     input_audio_transcription: { model: 'gpt-4o-mini-transcribe' },
     turn_detection: {
-      type: 'server_vad',
+      type: 'server_vad',              // configurable via VAD_TYPE env var
       create_response: true,
       interrupt_response: true,
       silence_duration_ms: 400,
@@ -322,20 +324,22 @@ class RealtimeSession extends EventEmitter {
 
 **Audio output:** `response.audio.delta` events contain base64-encoded 24 kHz mono PCM16 chunks. The first chunk triggers the `speaking` event. All chunks are emitted as `audio` events.
 
-**Turn detection:** Handled by `server_vad` on the API side:
-- `create_response: true` — automatically generates a response when the user stops speaking
+**Turn detection:** Handled by `server_vad` on the API side (configurable via `VAD_TYPE` env var, can switch to `semantic_vad`):
+- `create_response: true` — automatically generates a response when the user finishes speaking
 - `interrupt_response: true` — automatically cancels the current response when the user starts speaking again
-- `silence_duration_ms: 400` — how long the user must be silent before the API commits their speech
-- `threshold: 0.5` — activation threshold to filter noise and ghost speech
+- `silence_duration_ms: 400` — how long to wait after speech stops (default 200ms was too aggressive)
+- `threshold: 0.5` — filters noise and residual FFmpeg buffer flushes
 
-**Interruption handling:** When `input_audio_buffer.speech_started` fires during an active response (`isSpeaking === true`), the session emits `'interrupted'`. The `response.done` handler checks `event.response.status` — cancelled and failed responses are logged but do not emit `'done'`.
+When `VAD_TYPE=semantic_vad` is set, the config switches to `semantic_vad` with configurable `eagerness` (`low`/`medium`/`high`/`auto`). Note: `semantic_vad` currently exhibits high latency (~10s) through Discord's audio pipeline and is not recommended as default.
+
+**Interruption handling:** When `input_audio_buffer.speech_started` fires during an active response (`isSpeaking === true`), the session emits `'interrupted'`. The client sends `conversation.item.truncate` with the number of audio milliseconds actually played, so the model's conversation history reflects what the user actually heard (not the full unplayed response). The `response.done` handler checks `event.response.status` — cancelled and failed responses are logged but do not emit `'done'`.
 
 **Function calling:** When the model calls a tool, the `response.function_call_arguments.done` event fires. The session emits `function_call` with `callId`, `name`, and `arguments`. After the orchestrator processes the call, it sends the result via `sendToolResult()`, which creates a `function_call_output` conversation item and triggers a new `response.create`.
 
 **Connection lifecycle:**
 - Opened on wake word detection (during `connecting` state).
 - Stays alive across multiple turns (follow-up questions).
-- Closed on idle timeout (8s), `end_conversation` tool call, error, or user leaving.
+- Closed on idle timeout (3s), `end_conversation` tool call, error, or user leaving.
 - Max session: 55 minutes (API limit is 60).
 
 **Response audio conversion:** `convert24kMonoTo48kStereo()` upsamples response audio for Discord playback by duplicating each sample (24k → 48k) and copying mono to both stereo channels.
@@ -806,7 +810,7 @@ The key insight: audio streams continuously to the API — the server VAD handle
 - [x] Streaming works: audio plays before full response is generated
 - [x] End-to-end latency ~1-3s (end of speech → first audio playing)
 - [x] Multi-user queue: second user gets queued, served after first completes
-- [x] Idle timeout: if no user audio for 8s, bot closes session and returns to Idle
+- [x] Idle timeout: if no user audio for 3s after playback drains, bot closes session and returns to Idle
 - [x] Error in any pipeline stage → bot returns to Idle gracefully
 - [x] Follow-up questions work within the same session (no re-wake needed)
 - [x] Barge-in: user can interrupt the bot mid-response
@@ -880,13 +884,13 @@ The key insight: audio streams continuously to the API — the server VAD handle
 | LLM provider | OpenAI (via Realtime API) | Realtime API requires OpenAI. |
 | TTS provider | OpenAI (via Realtime API) | Built into Realtime API. ElevenLabs had free-tier voice restrictions. |
 | STT provider | OpenAI (via Realtime API) | Built into Realtime API. Deepgram had endpointing issues with Discord open-mic audio. |
-| Turn detection | `server_vad` with `create_response: true`, `interrupt_response: true`, `silence_duration_ms: 400`, `threshold: 0.5` | Batch approach couldn't support follow-ups or barge-in. `semantic_vad` was buggy. `server_vad` with silence padding works reliably. |
-| Audio delivery | Continuous streaming with silence padding | Batch approach worked for single turns but couldn't support multi-turn conversation. Continuous streaming + server_vad enables follow-ups, barge-in, and natural conversation flow. Silence padding (10ms frames every 20ms after 80ms gap) solves Discord's voice-activity-only packet delivery. |
-| Barge-in mechanism | Local energy detection (RMS ≥ 600, single chunk) stops AudioPlayer; server VAD handles API-side cancellation | Client-side `speaking:start` was too indiscriminate (triggered on coughs/echo). Explicit `response.cancel` on barge-in caused false positive cancellations. Energy threshold + server VAD is the sweet spot. |
+| Turn detection | `server_vad` with `create_response: true`, `interrupt_response: true`, 400ms silence, 0.5 threshold (configurable via `VAD_TYPE` + `VAD_EAGERNESS` env vars) | Batch approach couldn't support follow-ups or barge-in. `server_vad` with tuned silence duration works reliably through Discord. `semantic_vad` tested but had ~10s latency through Discord — available via env var. |
+| Audio delivery | Continuous streaming; silence padding always active | Batch approach worked for single turns but couldn't support multi-turn conversation. Continuous streaming enables follow-ups, barge-in, and natural conversation flow. Silence padding (10ms frames every 20ms after 80ms gap) solves Discord's voice-activity-only packet delivery for both VAD modes. |
+| Barge-in mechanism | Local energy detection (RMS ≥ 600, single chunk) stops AudioPlayer + `conversation.item.truncate`; server VAD handles API-side cancellation | Client-side `speaking:start` was too indiscriminate (triggered on coughs/echo). Explicit `response.cancel` on barge-in caused false positive cancellations. Energy threshold + server VAD is the sweet spot. `conversation.item.truncate` tells the API how much audio was actually played so conversation history stays accurate. |
 | Realtime API voice | `ash` | Tested during Phase 2. `nova` was not a valid Realtime API voice. |
 | Custom wake word | `Hey-Relay_en_windows_v4_0_0.ppn` (trained via Picovoice Console) | Custom `.ppn` file in project root, auto-detected at boot. Falls back to built-in `porcupine` keyword if not found. |
 | Knowledge architecture | Three-tier: fat system prompt + RAG (pgvector hybrid search) + Tavily live search | Model answers most questions instantly from prompt. Only calls tools for specific/dynamic info. Creates natural conversational feel. |
-| Silence timeout | 400ms (`silence_duration_ms` in server_vad) | Default 200ms was too aggressive, causing the bot to interrupt itself during natural pauses. 400ms gives breathing room. |
+| Silence timeout | `server_vad` with 400ms `silence_duration_ms` | Default 200ms was too aggressive, 400ms gives natural breathing room. `semantic_vad` with configurable `eagerness` available via env var but not recommended as default due to Discord latency. |
 
 ---
 
@@ -902,8 +906,10 @@ The key insight: audio streams continuously to the API — the server VAD handle
 | `SUPABASE_URL` | Opt | 3 | string | — | Supabase project URL (knowledge layer) |
 | `SUPABASE_SECRET_KEY` | Opt | 3 | string | — | Supabase secret key |
 | `TAVILY_API_KEY` | Opt | 3 | string | — | Tavily API key for live web search |
-| `IDLE_TIMEOUT_MS` | No | 2 | number | `8000` | How long to keep the session alive with no user audio before closing |
+| `IDLE_TIMEOUT_MS` | No | 2 | number | `3000` | How long to keep the session alive after playback drains before closing |
+| `VAD_TYPE` | No | 2 | string | `server_vad` | Turn detection mode: `server_vad` (recommended) or `semantic_vad` (experimental) |
+| `VAD_EAGERNESS` | No | 2 | string | `medium` | Semantic VAD eagerness: `low` (8s max wait), `medium` (4s max), `high` (2s max), `auto` |
 
 ---
 
-*Spec compiled: 2026-03-18 | Last updated: 2026-03-19 (Phase 3 complete, conversational rearchitecture complete) | Status: Active — heading into Phase 4*
+*Spec compiled: 2026-03-18 | Last updated: 2026-03-19 (conversational quality: truncation on barge-in, VAD config, idle timeout tuning) | Status: Active — heading into Phase 4*

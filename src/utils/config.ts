@@ -1,3 +1,6 @@
+export type VadType = 'semantic_vad' | 'server_vad';
+export type VadEagerness = 'low' | 'medium' | 'high' | 'auto';
+
 export interface Config {
   discord: {
     token: string;
@@ -19,6 +22,10 @@ export interface Config {
   };
   idle: {
     timeoutMs: number;
+  };
+  vad: {
+    type: VadType;
+    eagerness: VadEagerness;
   };
 }
 
@@ -56,7 +63,11 @@ export function getConfig(): Config {
       apiKey: process.env.TAVILY_API_KEY ?? '',
     },
     idle: {
-      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '15000', 10),
+      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '3000', 10),
+    },
+    vad: {
+      type: (process.env.VAD_TYPE ?? 'server_vad') as VadType,
+      eagerness: (process.env.VAD_EAGERNESS ?? 'medium') as VadEagerness,
     },
   };
 }

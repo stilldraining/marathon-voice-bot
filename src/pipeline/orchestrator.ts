@@ -20,9 +20,9 @@ const KEEP_LAST_ITEMS = 4;
  *   active → idle (idle timeout — no user audio for 15s after playback drains)
  *   any → idle (error, user left, another user wake-word)
  *
- * The API handles turn detection and response creation via server_vad
- * with create_response: true. We just keep audio flowing and manage
- * local playback.
+ * The API handles turn detection and response creation via semantic_vad
+ * (or server_vad fallback) with create_response: true. We keep audio
+ * flowing, manage local playback, and send truncation events on barge-in.
  */
 export type PipelineState = 'idle' | 'connecting' | 'active' | 'speaking';
 
@@ -130,6 +130,8 @@ export class Orchestrator {
   private playbackDraining = false;
   private isSummarizing = false;
   private transcripts: { role: string; text: string; itemId: string }[] = [];
+  /** Bytes of 24kHz mono PCM16 audio written to the playback stream. */
+  private responseAudioBytesPlayed = 0;
 
   constructor(deps: OrchestratorDeps) {
     this.deps = deps;
@@ -202,6 +204,7 @@ export class Orchestrator {
       if (energy >= BARGEIN_ENERGY_THRESHOLD) {
         this.bargeinTriggered = true;
         log('orchestrator', `Barge-in detected (energy ${energy.toFixed(0)}) — stopping playback`);
+        this.truncateAtCurrentPosition();
         this.stopPlayback();
         this.transition('active');
         this.e2eTimer = timer('e2e');
@@ -258,6 +261,8 @@ export class Orchestrator {
         apiKey: this.deps.config.openai.apiKey,
         voice: this.deps.config.openai.realtimeVoice || 'ash',
         tools: tools.length > 0 ? tools : undefined,
+        vadType: this.deps.config.vad.type,
+        vadEagerness: this.deps.config.vad.eagerness,
       };
 
       const session = new RealtimeSession(realtimeConfig);
@@ -276,7 +281,10 @@ export class Orchestrator {
       this.transition('active');
       this.resetIdleTimer();
       this.startSilencePadding();
-      log('orchestrator', 'Session active — streaming audio + silence padding, server_vad listening');
+      const vadLabel = this.deps.config.vad.type === 'semantic_vad'
+        ? `semantic_vad (eagerness=${this.deps.config.vad.eagerness})`
+        : 'server_vad';
+      log('orchestrator', `Session active — streaming audio + silence padding, ${vadLabel} listening`);
     } catch (err) {
       log('orchestrator', `Failed to open session: ${err}`);
       this.audioBuffer = [];
@@ -298,6 +306,7 @@ export class Orchestrator {
     });
 
     session.on('audio', (audioChunk: Buffer) => {
+      this.responseAudioBytesPlayed += audioChunk.length;
       const discordPcm = convert24kMonoTo48kStereo(audioChunk);
       if (this.responseStream && !this.responseStream.destroyed) {
         this.responseStream.write(discordPcm);
@@ -305,7 +314,8 @@ export class Orchestrator {
     });
 
     session.on('interrupted', () => {
-      log('orchestrator', 'Server VAD detected interruption');
+      log('orchestrator', 'VAD detected interruption');
+      this.truncateAtCurrentPosition();
       this.stopPlayback();
       this.transition('active');
       this.resetIdleTimer();
@@ -487,10 +497,26 @@ export class Orchestrator {
     }
   }
 
+  // -- Truncation --
+
+  /**
+   * Notify the API how much response audio was actually played before
+   * interruption. 24kHz mono PCM16 = 48000 bytes/sec → ms = bytes / 48.
+   * Only meaningful when the response is still in-flight (state === speaking).
+   * After response.done, the API already has the full response committed.
+   */
+  private truncateAtCurrentPosition(): void {
+    if (!this.session) return;
+    if (this.state !== 'speaking') return;
+    const audioEndMs = Math.floor(this.responseAudioBytesPlayed / 48);
+    this.session.truncateResponse(audioEndMs);
+  }
+
   // -- Playback --
 
   private startResponsePlayback(): void {
     this.bargeinTriggered = false;
+    this.responseAudioBytesPlayed = 0;
     this.responseStream = new PassThrough();
 
     const resource = createAudioResource(this.responseStream, {
@@ -543,9 +569,10 @@ export class Orchestrator {
   }
 
   // -- Silence padding --
-  // Discord only sends opus packets during voice activity. The server VAD
-  // needs continuous audio (including silence) to detect speech_stopped.
-  // Without this, the VAD hangs in "speech detected" state forever.
+  // Discord only sends opus packets during voice activity. Both server_vad
+  // and semantic_vad need continuous audio to detect speech boundaries.
+  // Without silence frames, the VAD never sees speech_stopped after the
+  // user goes quiet, because Discord simply stops sending packets.
 
   private startSilencePadding(): void {
     this.stopSilencePadding();

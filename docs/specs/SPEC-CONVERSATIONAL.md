@@ -1,8 +1,16 @@
 # Spec Addendum: Conversational Improvements
 
 **Date:** 2026-03-18
-**Status:** Ready to implement
+**Status:** SUPERSEDED — see notes below
 **Depends on:** Phase 2 complete (Realtime API working)
+
+> **Superseded (2026-03-19):** This spec was written for the Phase 2 batch-audio architecture
+> (single-turn Q&A with silence detection, Cooldown/FollowUp states). The codebase was
+> rearchitected to use persistent streaming sessions with `server_vad` (later upgraded to
+> `semantic_vad`), which natively handles follow-ups, interruptions, and barge-in within a
+> single WebSocket session. The concepts below (FollowUp state, separate interruption handling,
+> per-request WebSocket lifecycle) are no longer applicable. See `SPEC.md` for the current
+> architecture.
 
 These are three changes to make Relay feel conversational rather than prompt-driven. Implement in order.
 

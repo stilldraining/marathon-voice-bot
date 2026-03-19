@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 import { log, timer } from '../utils/logger';
 import { getSystemPrompt } from '../knowledge/system-prompt-loader';
+import type { VadType, VadEagerness } from '../utils/config';
 
 const REALTIME_URL = 'wss://api.openai.com/v1/realtime?model=gpt-realtime';
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -11,6 +12,8 @@ export interface RealtimeConfig {
   apiKey: string;
   voice?: string;
   tools?: RealtimeTool[];
+  vadType?: VadType;
+  vadEagerness?: VadEagerness;
 }
 
 export interface RealtimeTool {
@@ -47,6 +50,8 @@ export class RealtimeSession extends EventEmitter {
   private isSpeaking = false;
   private conversationItems: string[] = [];
   private latestTokenUsage = 0;
+  private currentResponseItemId: string | null = null;
+  private responseAudioBytes = 0;
 
   constructor(config: RealtimeConfig) {
     super();
@@ -205,8 +210,52 @@ export class RealtimeSession extends EventEmitter {
     return this.conversationItems.slice(0, this.conversationItems.length - keepLast);
   }
 
+  /**
+   * Tell the API how much response audio was actually played before the
+   * user interrupted. This keeps the conversation history aligned with
+   * what the user actually heard (WebSocket clients must do this manually;
+   * WebRTC gets it for free).
+   */
+  truncateResponse(audioEndMs: number): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.currentResponseItemId) return;
+
+    this.ws.send(JSON.stringify({
+      type: 'conversation.item.truncate',
+      item_id: this.currentResponseItemId,
+      content_index: 0,
+      audio_end_ms: audioEndMs,
+    }));
+
+    log('realtime', `Truncated response ${this.currentResponseItemId} at ${audioEndMs}ms`);
+  }
+
+  get responseItemId(): string | null {
+    return this.currentResponseItemId;
+  }
+
+  get vadType(): VadType {
+    return this.config.vadType || 'server_vad';
+  }
+
   private configureSession(): void {
     if (!this.ws) return;
+
+    const vadType = this.config.vadType || 'server_vad';
+    const turnDetection: Record<string, any> = vadType === 'semantic_vad'
+      ? {
+          type: 'semantic_vad',
+          eagerness: this.config.vadEagerness || 'medium',
+          create_response: true,
+          interrupt_response: true,
+        }
+      : {
+          type: 'server_vad',
+          create_response: true,
+          interrupt_response: true,
+          silence_duration_ms: 400,
+          threshold: 0.5,
+        };
 
     const sessionConfig: Record<string, any> = {
       instructions: getSystemPrompt(),
@@ -217,14 +266,7 @@ export class RealtimeSession extends EventEmitter {
       input_audio_transcription: {
         model: 'gpt-4o-mini-transcribe',
       },
-      turn_detection: {
-        type: 'server_vad',
-        create_response: true,
-        interrupt_response: true,
-        silence_duration_ms: 400,
-        threshold: 0.5,
-      },
-      truncation: 'auto',
+      turn_detection: turnDetection,
     };
 
     if (this.config.tools && this.config.tools.length > 0) {
@@ -249,7 +291,7 @@ export class RealtimeSession extends EventEmitter {
       this.emit('error', new Error('Session duration limit reached'));
     }, MAX_SESSION_MS);
 
-    log('realtime', `Session configured (server_vad, create_response: true, voice: ${this.config.voice || 'ash'})`);
+    log('realtime', `Session configured (${vadType}${vadType === 'semantic_vad' ? ` eagerness=${this.config.vadEagerness || 'medium'}` : ''}, voice: ${this.config.voice || 'ash'})`);
   }
 
   private handleEvent(event: any): void {
@@ -258,12 +300,16 @@ export class RealtimeSession extends EventEmitter {
         log('realtime', 'Session created');
         break;
 
-      case 'session.updated':
-        log('realtime', `Session updated — turn_detection: ${event.session?.turn_detection?.type ?? 'none'}, tools: ${JSON.stringify(event.session?.tools?.map((t: any) => t.name) ?? [])}`);
+      case 'session.updated': {
+        const td = event.session?.turn_detection;
+        const tdType = td?.type ?? 'none';
+        const toolNames = event.session?.tools?.map((t: any) => t.name) ?? [];
+        log('realtime', `Session updated — turn_detection: ${tdType}${td?.eagerness ? ` (eagerness=${td.eagerness})` : ''}, tools: ${JSON.stringify(toolNames)}`);
         break;
+      }
 
       case 'input_audio_buffer.speech_started':
-        log('realtime', `Speech detected by server VAD (item: ${event.item_id})`);
+        log('realtime', `Speech detected by VAD (item: ${event.item_id})`);
         if (this.isSpeaking) {
           log('realtime', 'User interrupted during response — server will auto-cancel');
           this.isSpeaking = false;
@@ -283,11 +329,14 @@ export class RealtimeSession extends EventEmitter {
       case 'response.created':
         log('realtime', 'Generating response...');
         this.firstAudioEmitted = false;
+        this.currentResponseItemId = null;
+        this.responseAudioBytes = 0;
         break;
 
       case 'response.audio.delta':
         if (event.delta) {
           const audioBuffer = Buffer.from(event.delta, 'base64');
+          this.responseAudioBytes += audioBuffer.length;
 
           if (!this.firstAudioEmitted) {
             this.firstAudioEmitted = true;
@@ -401,6 +450,11 @@ export class RealtimeSession extends EventEmitter {
         break;
 
       case 'response.output_item.added':
+        if (event.item?.type === 'message' && event.item?.id) {
+          this.currentResponseItemId = event.item.id;
+        }
+        break;
+
       case 'response.output_item.done':
       case 'response.content_part.added':
       case 'response.content_part.done':
