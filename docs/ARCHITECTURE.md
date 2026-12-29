@@ -181,6 +181,6 @@ Both FFmpeg processes auto-respawn on crash.
 
 ## Deployment
 
-- **Dockerfile:** Multi-stage build (node:20-slim), `npm ci` for both build and runtime stages
+- **Dockerfile:** Multi-stage build (node:24-slim), `npm ci` for both build and runtime stages
 - **Railway:** `railway.json` with `ALWAYS` restart policy, max 5 retries
 - **Slash commands:** Registered globally via Discord REST API on startup
