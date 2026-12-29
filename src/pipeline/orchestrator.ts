@@ -5,6 +5,7 @@ import { ToneType } from './audio';
 import { RealtimeSession, RealtimeConfig, RealtimeTool, FunctionCallEvent, convert24kMonoTo48kStereo } from './realtime';
 import { retrieveContext, formatResultsForModel } from '../knowledge/retriever';
 import { searchLiveInfo } from '../knowledge/live-search';
+import { createClient } from '@supabase/supabase-js';
 import { log, timer } from '../utils/logger';
 import { recordQuery } from '../utils/usage';
 import type { Config } from '../utils/config';
@@ -95,6 +96,22 @@ function getTools(config: Config): RealtimeTool[] {
           query: { type: 'string', description: 'What to search the web for' },
         },
         required: ['query'],
+      },
+    });
+  }
+
+  if (config.supabase.url && config.supabase.secretKey) {
+    tools.push({
+      name: 'save_correction',
+      description: 'Save a verified correction when you searched the knowledge base and found that your previous answer was wrong. Only call this AFTER search_game_knowledge returned data that contradicts what you originally said. Do NOT call this based on user claims alone.',
+      parameters: {
+        type: 'object',
+        properties: {
+          wrong_claim: { type: 'string', description: 'What you originally said that was incorrect' },
+          verified_answer: { type: 'string', description: 'The correct answer according to the knowledge base' },
+          source_query: { type: 'string', description: 'The search query you used to verify' },
+        },
+        required: ['wrong_claim', 'verified_answer', 'source_query'],
       },
     });
   }
@@ -429,13 +446,13 @@ export class Orchestrator {
           return;
         }
 
-        const results = await retrieveContext(query, {
+        const { results, corrections } = await retrieveContext(query, {
           supabaseUrl: config.supabase.url,
           supabaseKey: config.supabase.secretKey,
           openaiApiKey: config.openai.apiKey,
         });
 
-        const formatted = formatResultsForModel(results);
+        const formatted = formatResultsForModel(results, corrections);
         this.session.sendToolResult(call.callId, formatted);
         break;
       }
@@ -456,6 +473,36 @@ export class Orchestrator {
 
         const liveResults = await searchLiveInfo(query, tavilyKey);
         this.session.sendToolResult(call.callId, liveResults);
+        break;
+      }
+
+      case 'save_correction': {
+        const { wrong_claim, verified_answer, source_query } = args;
+        if (!wrong_claim || !verified_answer || !source_query) {
+          this.session.sendToolResult(call.callId, 'Error: missing required parameters');
+          return;
+        }
+
+        log('orchestrator', `Saving correction: "${wrong_claim}" → "${verified_answer}"`);
+        const cfg = this.deps.config;
+
+        if (!cfg.supabase.url || !cfg.supabase.secretKey) {
+          this.session.sendToolResult(call.callId, 'Corrections storage not configured.');
+          return;
+        }
+
+        const sb = createClient(cfg.supabase.url, cfg.supabase.secretKey);
+        const { error: insertError } = await sb
+          .from('corrections')
+          .insert({ wrong_claim, verified_answer, source_query });
+
+        if (insertError) {
+          log('orchestrator', `Failed to save correction: ${insertError.message}`);
+          this.session.sendToolResult(call.callId, 'Failed to save correction.');
+        } else {
+          log('orchestrator', 'Correction saved successfully');
+          this.session.sendToolResult(call.callId, 'Correction saved. This will be remembered for future sessions.');
+        }
         break;
       }
 
