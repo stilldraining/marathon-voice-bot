@@ -63,7 +63,7 @@ export function getConfig(): Config {
       apiKey: process.env.TAVILY_API_KEY ?? '',
     },
     idle: {
-      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '3000', 10),
+      timeoutMs: parseInt(process.env.IDLE_TIMEOUT_MS ?? '7000', 10),
     },
     vad: {
       type: (process.env.VAD_TYPE ?? 'server_vad') as VadType,

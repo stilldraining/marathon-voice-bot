@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits, ChatInputCommandInteraction, GuildMember } from 'discord.js';
+import { Client, GatewayIntentBits, ChatInputCommandInteraction, GuildMember, MessageFlags } from 'discord.js';
 
 import { registerCommands } from './commands';
 import { VoiceManager } from './voice';
@@ -29,7 +29,7 @@ export async function createBot(config: Config, keywordPath: string): Promise<Cl
 
     const guildId = interaction.guildId;
     if (!guildId) {
-      await interaction.reply({ content: 'This command can only be used in a server.', ephemeral: true });
+      await interaction.reply({ content: 'This command can only be used in a server.', flags: MessageFlags.Ephemeral });
       return;
     }
 
@@ -48,15 +48,15 @@ export async function createBot(config: Config, keywordPath: string): Promise<Cl
           await handleScrape(interaction, config);
           break;
         default:
-          await interaction.reply({ content: 'Unknown command.', ephemeral: true });
+          await interaction.reply({ content: 'Unknown command.', flags: MessageFlags.Ephemeral });
       }
     } catch (err) {
       log('bot', `Command error: ${err}`, 'error');
       const msg = err instanceof Error ? err.message : 'Something went wrong.';
       if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({ content: msg, ephemeral: true }).catch(() => {});
+        await interaction.followUp({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
       } else {
-        await interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
+        await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
       }
     }
   });
@@ -92,18 +92,18 @@ async function handleJoin(
   const channel = member.voice.channel;
 
   if (!channel) {
-    await interaction.reply({ content: 'Join a voice channel first.', ephemeral: true });
+    await interaction.reply({ content: 'Join a voice channel first.', flags: MessageFlags.Ephemeral });
     return;
   }
 
   const guildId = interaction.guildId!;
 
   if (voiceManagers.has(guildId)) {
-    await interaction.reply({ content: "I'm already in a voice channel. Use `/leave` first.", ephemeral: true });
+    await interaction.reply({ content: "I'm already in a voice channel. Use `/leave` first.", flags: MessageFlags.Ephemeral });
     return;
   }
 
-  await interaction.deferReply({ ephemeral: true });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const vm = new VoiceManager(config, keywordPath);
   await vm.join(channel);
@@ -117,13 +117,13 @@ async function handleLeave(interaction: ChatInputCommandInteraction): Promise<vo
   const vm = voiceManagers.get(guildId);
 
   if (!vm || !vm.isConnected) {
-    await interaction.reply({ content: "I'm not in a voice channel.", ephemeral: true });
+    await interaction.reply({ content: "I'm not in a voice channel.", flags: MessageFlags.Ephemeral });
     return;
   }
 
   vm.leave();
   voiceManagers.delete(guildId);
-  await interaction.reply({ content: 'Left the voice channel.', ephemeral: true });
+    await interaction.reply({ content: 'Left the voice channel.', flags: MessageFlags.Ephemeral });
 }
 
 async function handleStatus(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -173,7 +173,7 @@ async function handleStatus(interaction: ChatInputCommandInteraction): Promise<v
     }
   }
 
-  await interaction.reply({ content: lines.join('\n'), ephemeral: true });
+  await interaction.reply({ content: lines.join('\n'), flags: MessageFlags.Ephemeral });
 }
 
 async function handleScrape(
@@ -181,11 +181,11 @@ async function handleScrape(
   config: Config,
 ): Promise<void> {
   if (!config.supabase.url || !config.supabase.secretKey) {
-    await interaction.reply({ content: 'Knowledge base not configured (missing Supabase credentials).', ephemeral: true });
+    await interaction.reply({ content: 'Knowledge base not configured (missing Supabase credentials).', flags: MessageFlags.Ephemeral });
     return;
   }
 
-  await interaction.deferReply({ ephemeral: true });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   log('bot', `Knowledge refresh triggered by ${interaction.user.tag}`);
 
   try {

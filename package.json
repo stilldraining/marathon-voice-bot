@@ -21,7 +21,7 @@
     "ai",
     "marathon"
   ],
-  "license": "UNLICENSED",
+  "license": "MIT",
   "private": true,
   "dependencies": {
     "@discordjs/voice": "^0.19.2",
