@@ -1,5 +1,19 @@
 node_modules/
 dist/
 .env
+.env.*
+!.env.example
 *.ppn
 *.log
+
+# Keys, logins and private notes
+*.pem
+*.key
+*.p12
+*.pfx
+.npmrc
+.netrc
+*credentials*.json
+*secret*.json
+.claude/
+HANDOVER.md
